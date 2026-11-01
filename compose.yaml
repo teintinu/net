@@ -1,0 +1,19 @@
+services:
+  app:
+    build:
+      context: .
+      args:
+        KUBECTL_VERSION: ${KUBECTL_VERSION:-v1.34.0}
+    ports:
+      - "127.0.0.1:${APP_PORT:-17777}:17777"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 17777
+      XDG_STATE_HOME: /data
+      KUBE_NODE_MANAGER_KNOWN_HOSTS: /data/ssh/known_hosts
+    volumes:
+      - kube-node-manager-data:/data
+    restart: unless-stopped
+
+volumes:
+  kube-node-manager-data:

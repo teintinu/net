@@ -1,0 +1,9 @@
+node_modules
+public
+.git
+.env
+.env.*
+coverage
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
