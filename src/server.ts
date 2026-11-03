@@ -48,7 +48,8 @@ export function startServer(inventory: Inventory): ReturnType<typeof Bun.serve> 
     throw new Error("PORT deve ser um inteiro entre 1 e 65535.");
   }
   return Bun.serve({
-    hostname: process.env.HOST ?? "0.0.0.0",
+    // Padrão em loopback: o container define HOST=0.0.0.0 explicitamente no compose/Dockerfile.
+    hostname: process.env.HOST ?? "127.0.0.1",
     port,
     fetch: createServerHandler(inventory),
   });

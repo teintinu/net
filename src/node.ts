@@ -1,6 +1,7 @@
 import { isIP } from "node:net";
 
 export type NodeRole = "control-plane" | "worker";
+export type DnsNodeRole = "none" | "ns1" | "ns2";
 
 export interface NodeInput {
   host: string;
@@ -10,8 +11,23 @@ export interface NodeInput {
 }
 
 export interface ManagedNode extends NodeInput {
+  dnsRole: DnsNodeRole;
+  systemInfo?: NodeSystemInfo;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface NodeSystemInfo {
+  publicIpv4: string | null;
+  publicIpv4PeerHost: string | null;
+  publicIpv4CheckedAt: string | null;
+  publicIpv4Error: string | null;
+  cpuCores: number | null;
+  memoryMiB: number | null;
+  diskUsedGiB: number | null;
+  diskTotalGiB: number | null;
+  checkedAt: string | null;
+  error: string | null;
 }
 
 const namePattern =

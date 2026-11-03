@@ -48,11 +48,19 @@ export function explainSshFailure(detail: string): UserFacingError {
       status: 500,
     };
   }
-  if (/connection timed out|operation timed out|timeout aguardando ssh|timed out/i.test(value)) {
+  if (/O comando excedeu o tempo de espera no servidor|operation timed out/i.test(value)) {
+    return {
+      code: "SSH_COMMAND_TIMEOUT",
+      message: "O comando demorou mais que o tempo limite no servidor.",
+      recovery: "A conexão SSH estava funcionando: o servidor é que não concluiu a tarefa no prazo. O app verifica o estado real e repete automaticamente; se persistir, veja o estado do serviço indicado na etapa.",
+      status: 504,
+    };
+  }
+  if (/connection timed out|timeout aguardando ssh|timed out|banner exchange|kex_exchange_identification|connection reset|connection closed by remote host/i.test(value)) {
     return {
       code: "SSH_CONNECTION_TIMEOUT",
-      message: "A conexão SSH expirou.",
-      recovery: "Confira se o VPS está ligado, se a porta SSH está correta e se o firewall permite a conexão.",
+      message: "A conexão SSH não completou.",
+      recovery: "O app já tentou novamente automaticamente. Se o problema continuar, verifique na tabela de nós o estado SSH do VPS: ele indica se o host está fora do ar, se a porta responde e se o firewall libera o acesso.",
       status: 504,
     };
   }

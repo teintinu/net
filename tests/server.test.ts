@@ -1,26 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { createServerHandler } from "../src/server.ts";
 import type { Inventory } from "../src/inventory.ts";
+import { createMockInventory } from "./mock-inventory.ts";
 
 function emptyInventory(): Inventory {
-  return {
-    addNode() {
-      throw new Error("not used");
-    },
-    listNodes() {
-      return [];
-    },
-    removeNode() {
-      return false;
-    },
-    setNodeRole() {
-      throw new Error("not used");
-    },
-    assignControlPlane() {
-      throw new Error("not used");
-    },
-    close() {},
-  };
+  return createMockInventory();
 }
 
 describe("createServerHandler", () => {

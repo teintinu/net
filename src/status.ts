@@ -4,6 +4,7 @@ import {
   hasManagedSshPrivateKey,
   knownHostsPath,
   sshIdentityArguments,
+  sshMultiplexingArguments,
 } from "./ssh.ts";
 import { explainSshStatus } from "./errors.ts";
 
@@ -33,15 +34,33 @@ export async function checkNodesStatus(
   nodes: ManagedNode[],
   probeSsh: (node: ManagedNode) => Promise<NodeStatus["ssh"]> = checkSsh,
   probeCluster: (node: ManagedNode) => Promise<ClusterProbe | null> = checkKubernetesCluster,
+  diagnosePeer: (source: ManagedNode, target: ManagedNode) => Promise<{ reachable: boolean } | null> = probePortFromPeer,
 ): Promise<Map<string, NodeStatus>> {
   const sshStatuses = new Map(
     await Promise.all(
-    nodes.map(async (node) => {
-      const ssh = await probeSsh(node);
-      return [node.host, ssh] as const;
-    }),
+      nodes.map(async (node) => {
+        const ssh = await probeSsh(node);
+        return [node.host, ssh] as const;
+      }),
     ),
   );
+
+  // Falha de conexão: descobre automaticamente se outro nó alcança a porta 22 do alvo.
+  // O resultado entra no detalhe exibido no app, sem exigir diagnóstico manual.
+  // Só diagnostica host inalcançável (não "não configurado", que é falha de chave).
+  const failed = nodes.filter((node) => sshStatuses.get(node.host)?.state === "offline");
+  const reachablePeer = nodes.find((node) => sshStatuses.get(node.host)?.state === "online");
+  if (failed.length > 0 && reachablePeer) {
+    await Promise.all(failed.map(async (node) => {
+      const current = sshStatuses.get(node.host)!;
+      const probe = await diagnosePeer(reachablePeer, node).catch(() => null);
+      if (!probe) return;
+      sshStatuses.set(node.host, {
+        ...current,
+        detail: `${current.detail ?? "conexão não completou"} · Porta ${node.port} vista de ${reachablePeer.host}: ${probe.reachable ? "acessível" : "sem resposta"}.`,
+      });
+    }));
+  }
   const controlPlane = nodes.find((node) => node.role === "control-plane");
   let cluster: ClusterProbe | null = null;
   if (controlPlane && sshStatuses.get(controlPlane.host)?.state === "online") {
@@ -64,6 +83,57 @@ export async function checkNodesStatus(
   }));
 }
 
+const portProbeCache = new Map<string, { at: number; reachable: boolean }>();
+
+async function probePortFromPeer(
+  source: ManagedNode,
+  target: ManagedNode,
+): Promise<{ reachable: boolean } | null> {
+  const key = `${source.host}->${target.host}:${target.port}`;
+  const cached = portProbeCache.get(key);
+  if (cached && Date.now() - cached.at < 60_000) return { reachable: cached.reachable };
+  const script = `timeout 5 sh -c "exec 3<>/dev/tcp/${target.host}/${target.port}" 2>/dev/null && echo PORT_OPEN || echo PORT_CLOSED`;
+  const output = await new Promise<string | null>((resolve) => {
+    const child = spawn(
+      "ssh",
+      [
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", `UserKnownHostsFile=${knownHostsPath}`,
+        "-o", "GlobalKnownHostsFile=/dev/null",
+        ...sshIdentityArguments(),
+        ...sshMultiplexingArguments(),
+        "-o", "ConnectTimeout=5",
+        "-p", String(source.port),
+        `${source.user}@${source.host}`,
+        script,
+      ],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+    let stdout = "";
+    const timeout = setTimeout(() => {
+      child.kill("SIGTERM");
+      resolve(null);
+    }, 12_000);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout = `${stdout}${chunk}`.slice(-200);
+    });
+    child.once("error", () => {
+      clearTimeout(timeout);
+      resolve(null);
+    });
+    child.once("close", () => {
+      clearTimeout(timeout);
+      resolve(stdout);
+    });
+  });
+  if (output === null) return null;
+  const reachable = output.includes("PORT_OPEN");
+  portProbeCache.set(key, { at: Date.now(), reachable });
+  return { reachable };
+}
+
 async function checkKubernetesCluster(controlPlane: ManagedNode): Promise<ClusterProbe | null> {
   return new Promise((resolve) => {
     const destination = `${controlPlane.user}@${controlPlane.host}`;
@@ -76,6 +146,7 @@ async function checkKubernetesCluster(controlPlane: ManagedNode): Promise<Cluste
         "-o", `UserKnownHostsFile=${knownHostsPath}`,
         "-o", "GlobalKnownHostsFile=/dev/null",
         ...sshIdentityArguments(),
+        ...sshMultiplexingArguments(),
         "-o", "ConnectTimeout=5",
         "-p", String(controlPlane.port),
         destination,
@@ -190,6 +261,7 @@ async function checkSsh(
         "-o",
         "GlobalKnownHostsFile=/dev/null",
         ...sshIdentityArguments(),
+        ...sshMultiplexingArguments(),
         "-o",
         "ConnectTimeout=5",
         "-o",

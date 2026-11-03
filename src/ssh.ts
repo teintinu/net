@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { appendFile, chmod, mkdir, readFile, stat } from "node:fs/promises";
+import { chmodSync, mkdirSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -25,6 +26,46 @@ let keyGeneration: Promise<string> | undefined;
 
 export function sshIdentityArguments(): string[] {
   return ["-i", sshIdentityPath, "-o", "IdentitiesOnly=yes"];
+}
+
+let controlDirectory: string | undefined;
+
+/**
+ * Diretório privado dos sockets de multiplexação (0700). Reaproveitar uma conexão
+ * por (usuário, host, porta) evita rajadas de handshake quando vários passos rodam
+ * em sequência — foi a causa de timeouts intermitentes.
+ */
+export function sshControlDirectory(): string {
+  if (controlDirectory) return controlDirectory;
+  const base = process.env.KUBE_NODE_MANAGER_SSH_SOCKETS ?? join(dirname(sshIdentityPath), "sockets");
+  try {
+    mkdirSync(base, { recursive: true, mode: 0o700 });
+    chmodSync(base, 0o700);
+  } catch {
+    // Sem diretório próprio, cai para o tmp do container.
+    const fallback = join("/tmp", "knm-ssh-sockets");
+    try {
+      mkdirSync(fallback, { recursive: true, mode: 0o700 });
+      controlDirectory = fallback;
+      return controlDirectory;
+    } catch {
+      controlDirectory = "";
+      return controlDirectory;
+    }
+  }
+  controlDirectory = base;
+  return controlDirectory;
+}
+
+/** Argumentos comuns de multiplexação; string vazia quando o diretório não está disponível. */
+export function sshMultiplexingArguments(): string[] {
+  const directory = sshControlDirectory();
+  if (directory === "") return [];
+  return [
+    "-o", "ControlMaster=auto",
+    "-o", `ControlPath=${join(directory, "%C")}`,
+    "-o", "ControlPersist=120",
+  ];
 }
 
 export async function hasManagedSshPrivateKey(): Promise<boolean> {

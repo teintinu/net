@@ -1,0 +1,793 @@
+import type { Inventory } from "./inventory.ts";
+import { Readable } from "node:stream";
+import type { ManagedNode } from "./node.ts";
+import { runRemoteScript, type RemoteRunner } from "./remote.ts";
+import { ImageStreamError, streamImageToContainerd } from "./image-stream.ts";
+import { managedNameservers } from "./dns-zones.ts";
+import { runVerifiedStep, type StepVerification } from "./step.ts";
+
+export type DeployProjectId = "auth" | "net";
+
+export interface DeployStepView {
+  stepId: string;
+  state: "running" | "completed" | "skipped" | "failed";
+  message: string;
+}
+
+export interface DeployProgress {
+  stepId?: string;
+  state?: "running" | "completed" | "skipped" | "failed";
+  message: string;
+}
+
+export interface DeployResult {
+  projectId: DeployProjectId;
+  namespace: string;
+  hostname: string;
+  image: string | null;
+  ingressName: string;
+  tlsSecretName: string;
+  adminSecret: string | null;
+  message: string;
+}
+
+export class DeployError extends Error {
+  code: string;
+  recovery: string;
+  status: number;
+
+  constructor(code: string, message: string, recovery: string, status = 409) {
+    super(message);
+    this.name = "DeployError";
+    this.code = code;
+    this.recovery = recovery;
+    this.status = status;
+  }
+}
+
+export interface DeployContext {
+  projectId: DeployProjectId;
+  namespace: string;
+  hostname: string;
+  ingressName: string;
+  tlsSecretName: string;
+  acmeEmail: string;
+  managerImage: string;
+  keycloakImage: string;
+  postgresImage: string;
+  keycloakAdmin: string;
+  keycloakAdminPassword: string;
+  postgresPassword: string;
+  email: string;
+}
+
+const certManagerVersion = "v1.16.2";
+const clusterIssuerName = "letsencrypt-prod";
+const managerImageDefault = process.env.KUBE_NODE_MANAGER_MANAGER_IMAGE?.trim() || "kube-node-manager:runtime";
+const keycloakImageDefault = "quay.io/keycloak/keycloak:26.0.7";
+const postgresImageDefault = "postgres:16-alpine";
+
+async function verifyKubernetesReady(
+  node: ManagedNode,
+  namespace: string,
+  deployment: string,
+  runRemote: RemoteRunner,
+): Promise<StepVerification> {
+  const output = await runRemote(node, `set -eu
+K() { if [ "$(id -u)" -eq 0 ]; then /usr/local/bin/k3s kubectl "$@"; else sudo -n /usr/local/bin/k3s kubectl "$@"; fi; }
+if ! K get namespace '${namespace}' >/dev/null 2>&1; then echo "NAMESPACE_MISSING"; exit 0; fi
+if ! K -n '${namespace}' get deployment '${deployment}' >/dev/null 2>&1; then echo "DEPLOYMENT_MISSING"; exit 0; fi
+ready="$(K -n '${namespace}' get deployment '${deployment}' -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
+desired="$(K -n '${namespace}' get deployment '${deployment}' -o jsonpath='{.spec.replicas}' 2>/dev/null || true)"
+printf 'READY=%s\nDESIRED=%s\n' "\${ready:-0}" "\${desired:-0}"`, 60_000);
+  if (output.includes("NAMESPACE_MISSING")) {
+    return { done: false, detail: `namespace ${namespace} ainda não existe` };
+  }
+  if (output.includes("DEPLOYMENT_MISSING")) {
+    return { done: false, detail: `deployment ${deployment} ainda não existe` };
+  }
+  const ready = Number(output.match(/READY=(\d+)/)?.[1] ?? 0);
+  const desired = Number(output.match(/DESIRED=(\d+)/)?.[1] ?? 0);
+  return {
+    done: desired > 0 && ready >= desired,
+    detail: desired > 0 && ready >= desired
+      ? `${namespace}/${deployment} com ${ready}/${desired} réplicas prontas`
+      : `${namespace}/${deployment} com ${ready}/${desired} réplicas prontas`,
+  };
+}
+
+async function verifyIngressReady(
+  node: ManagedNode,
+  context: DeployContext,
+  runRemote: RemoteRunner,
+): Promise<StepVerification> {
+  const output = await runRemote(node, `set -eu
+K() { if [ "$(id -u)" -eq 0 ]; then /usr/local/bin/k3s kubectl "$@"; else sudo -n /usr/local/bin/k3s kubectl "$@"; fi; }
+if ! K -n '${context.namespace}' get ingress '${context.ingressName}' >/dev/null 2>&1; then echo "INGRESS_MISSING"; exit 0; fi
+host="$(K -n '${context.namespace}' get ingress '${context.ingressName}' -o jsonpath='{.spec.rules[0].host}' 2>/dev/null || true)"
+tls="$(K -n '${context.namespace}' get ingress '${context.ingressName}' -o jsonpath='{.spec.tls[0].secretName}' 2>/dev/null || true)"
+printf 'HOST=%s\nTLS=%s\n' "$host" "$tls"`, 60_000);
+  if (output.includes("INGRESS_MISSING")) {
+    return { done: false, detail: `Ingress ${context.ingressName} ainda não existe` };
+  }
+  const host = output.match(/HOST=(\S+)/)?.[1] ?? "";
+  const tls = output.match(/TLS=(\S+)/)?.[1] ?? "";
+  const done = host === context.hostname && tls === context.tlsSecretName;
+  return {
+    done,
+    detail: done
+      ? `Ingress ${context.namespace}/${context.ingressName} com host ${host} e TLS ${tls}`
+      : `Ingress ${context.namespace}/${context.ingressName} diverge (host ${host || "ausente"}, TLS ${tls || "ausente"})`,
+  };
+}
+
+async function verifyCertManagerReady(
+  node: ManagedNode,
+  runRemote: RemoteRunner,
+): Promise<StepVerification> {
+  const output = await runRemote(node, `set -eu
+K() { if [ "$(id -u)" -eq 0 ]; then /usr/local/bin/k3s kubectl "$@"; else sudo -n /usr/local/bin/k3s kubectl "$@"; fi; }
+if ! K get deployment -n cert-manager cert-manager-webhook >/dev/null 2>&1; then echo "CERT_MANAGER_MISSING"; exit 0; fi
+ready=0
+for d in cert-manager cert-manager-webhook cert-manager-cainjector; do
+  r="$(K -n cert-manager get deployment "$d" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
+  if [ -n "$r" ] && [ "$r" -ge 1 ]; then ready=$((ready + 1)); fi
+done
+issuer="$(K get clusterissuer '${clusterIssuerName}' -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
+printf 'READY=%s\nISSUER=%s\n' "$ready" "$issuer"`, 60_000);
+  if (output.includes("CERT_MANAGER_MISSING")) {
+    return { done: false, detail: "cert-manager ainda não instalado" };
+  }
+  const ready = Number(output.match(/READY=(\d+)/)?.[1] ?? 0);
+  const issuer = output.match(/ISSUER=(\w+)/)?.[1] ?? "";
+  return {
+    done: ready >= 3 && issuer === "True",
+    detail: ready >= 3 && issuer === "True"
+      ? `cert-manager com 3/3 componentes prontos e ClusterIssuer ${clusterIssuerName} pronto`
+      : `cert-manager com ${ready}/3 componentes prontos; ClusterIssuer ${clusterIssuerName} ${issuer === "True" ? "pronto" : "ainda não pronto"}`,
+  };
+}
+
+export function buildDeployContext(
+  projectId: DeployProjectId,
+  secrets: { adminPassword: string; postgresPassword: string },
+  options: { acmeEmail?: string; managerImage?: string } = {},
+): DeployContext {
+  const isAuth = projectId === "auth";
+  return {
+    projectId,
+    namespace: projectId,
+    hostname: isAuth ? "auth.hoda5.com" : "net.teintinu.com",
+    ingressName: isAuth ? "keycloak" : "manager",
+    tlsSecretName: isAuth ? "auth-hoda5-tls" : "net-teintinu-tls",
+    acmeEmail: options.acmeEmail ?? "josefernandotolentino@gmail.com",
+    managerImage: options.managerImage ?? managerImageDefault,
+    keycloakImage: keycloakImageDefault,
+    postgresImage: postgresImageDefault,
+    keycloakAdmin: "admin",
+    keycloakAdminPassword: secrets.adminPassword,
+    postgresPassword: secrets.postgresPassword,
+    email: options.acmeEmail ?? "josefernandotolentino@gmail.com",
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* cert-manager e emissor Let's Encrypt (HTTP-01 via Traefik)          */
+/* ------------------------------------------------------------------ */
+
+export async function ensureCertManager(
+  node: ManagedNode,
+  context: DeployContext,
+  onProgress: (progress: DeployProgress) => void,
+  runRemote: RemoteRunner = runRemoteScript,
+): Promise<void> {
+  const certManagerReady = () => verifyCertManagerReady(node, runRemote);
+  const before = await certManagerReady();
+  if (before.done) {
+    report(onProgress, "cert-manager", "skipped", `Já estava validado: ${before.detail}.`);
+    return;
+  }
+  report(onProgress, "cert-manager", "running", before.detail);
+  const script = `set -eu
+K() { if [ "$(id -u)" -eq 0 ]; then /usr/local/bin/k3s kubectl "$@"; else sudo -n /usr/local/bin/k3s kubectl "$@"; fi; }
+echo "CERT_MANAGER_INSTALLED"
+if ! K get deployment -n cert-manager cert-manager-webhook >/dev/null 2>&1; then
+  K apply -f https://github.com/cert-manager/cert-manager/releases/download/${certManagerVersion}/cert-manager.yaml >/dev/null
+  echo "CERT_MANAGER_APPLIED"
+fi
+K -n cert-manager rollout status deployment/cert-manager --timeout=240s >/dev/null 2>&1 || true
+K -n cert-manager rollout status deployment/cert-manager-webhook --timeout=240s >/dev/null 2>&1 || true
+K -n cert-manager rollout status deployment/cert-manager-cainjector --timeout=240s >/dev/null 2>&1 || true
+if ! K get clusterissuer '${clusterIssuerName}' >/dev/null 2>&1; then
+  cat <<YAML | K apply -f - >/dev/null
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: ${clusterIssuerName}
+spec:
+  acme:
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: ${yamlScalar(context.acmeEmail)}
+    privateKeySecretRef:
+      name: ${clusterIssuerName}-account-key
+    solvers:
+      - http01:
+          ingress:
+            ingressClassName: traefik
+YAML
+  echo "CLUSTER_ISSUER_APPLIED"
+fi
+K wait --for=condition=Available deployment/cert-manager-webhook -n cert-manager --timeout=240s >/dev/null 2>&1 || true
+K get clusterissuer '${clusterIssuerName}' -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null | grep -q True && echo "CLUSTER_ISSUER_READY" || echo "CLUSTER_ISSUER_PENDING"
+echo "CERT_MANAGER_DONE"`;
+  const output = await runRemote(node, script, 10 * 60_000);
+  if (!output.includes("CERT_MANAGER_DONE")) {
+    throw new DeployError(
+      "CERT_MANAGER_FAILED",
+      "A instalação do cert-manager não foi concluída.",
+      "Confirme que o nó do control plane tem acesso à internet e repita a implantação. Nenhum projeto foi alterado.",
+      502,
+    );
+  }
+  const after = await certManagerReady();
+  if (!after.done) {
+    failStep(
+      onProgress,
+      "cert-manager",
+      "CERT_MANAGER_NOT_VALIDATED",
+      `O cert-manager não confirmou estar pronto: ${after.detail}.`,
+      "A etapa não foi marcada como concluída. O app repete automaticamente; se persistir, o cluster pode estar sem acesso à internet para puxar as imagens do cert-manager.",
+    );
+  }
+  report(onProgress, "cert-manager", "completed", `Verificado: ${after.detail}.`);
+}
+
+/* ------------------------------------------------------------------ */
+/* Namespace + certificado + Ingress                                   */
+/* ------------------------------------------------------------------ */
+
+export async function ensureNamespaceAndIngress(
+  node: ManagedNode,
+  context: DeployContext,
+  serviceName: string,
+  servicePort: number,
+  onProgress: (progress: DeployProgress) => void,
+  runRemote: RemoteRunner = runRemoteScript,
+): Promise<void> {
+  const before = await verifyIngressReady(node, context, runRemote);
+  if (before.done) {
+    report(onProgress, "ingress", "skipped", `Já estava validado: ${before.detail}.`);
+    return;
+  }
+  report(onProgress, "ingress", "running", before.detail);
+  const script = `set -eu
+K() { if [ "$(id -u)" -eq 0 ]; then /usr/local/bin/k3s kubectl "$@"; else sudo -n /usr/local/bin/k3s kubectl "$@"; fi; }
+cat <<YAML | K apply -f - >/dev/null
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ${context.namespace}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ${context.ingressName}
+  namespace: ${context.namespace}
+  annotations:
+    cert-manager.io/cluster-issuer: ${clusterIssuerName}
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts: [${yamlScalar(context.hostname)}]
+      secretName: ${context.tlsSecretName}
+  rules:
+    - host: ${yamlScalar(context.hostname)}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ${serviceName}
+                port:
+                  number: ${servicePort}
+YAML
+echo "INGRESS_APPLIED"`;
+  const output = await runRemote(node, script, 120_000);
+  if (!output.includes("INGRESS_APPLIED")) {
+    throw new DeployError(
+      "INGRESS_FAILED",
+      `Não foi possível criar o Ingress de ${context.hostname}.`,
+      "Verifique o status do Traefik no cluster e repita a implantação.",
+      502,
+    );
+  }
+  const after = await verifyIngressReady(node, context, runRemote);
+  if (!after.done) {
+    failStep(
+      onProgress,
+      "ingress",
+      "INGRESS_NOT_VALIDATED",
+      `O Ingress não confirmou o estado esperado: ${after.detail}.`,
+      "A etapa não foi marcada como concluída. O app repete automaticamente na próxima verificação.",
+    );
+  }
+  report(onProgress, "ingress", "completed", `Verificado: ${after.detail}.`);
+}
+
+/* ------------------------------------------------------------------ */
+/* Keycloak + Postgres                                                 */
+/* ------------------------------------------------------------------ */
+
+export async function deployKeycloak(
+  node: ManagedNode,
+  context: DeployContext,
+  onProgress: (progress: DeployProgress) => void,
+  runRemote: RemoteRunner = runRemoteScript,
+): Promise<void> {
+  await ensureNamespaceAndIngress(node, context, "keycloak", 8080, onProgress, runRemote);
+  const verifyKeycloak = () => verifyKubernetesReady(node, context.namespace, "keycloak", runRemote);
+  const before = await verifyKeycloak();
+  if (before.done) {
+    report(onProgress, "keycloak", "skipped", `Já estava validado: ${before.detail}.`);
+    return;
+  }
+  report(onProgress, "keycloak", "running", before.detail);
+  const script = `set -eu
+K() { if [ "$(id -u)" -eq 0 ]; then /usr/local/bin/k3s kubectl "$@"; else sudo -n /usr/local/bin/k3s kubectl "$@"; fi; }
+cat <<'YAML' | K apply -f - >/dev/null
+apiVersion: v1
+kind: Secret
+metadata:
+  name: keycloak-db
+  namespace: ${context.namespace}
+type: Opaque
+stringData:
+  POSTGRES_DB: keycloak
+  POSTGRES_USER: keycloak
+  POSTGRES_PASSWORD: "${escapeYaml(context.postgresPassword)}"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: keycloak-admin
+  namespace: ${context.namespace}
+type: Opaque
+stringData:
+  KEYCLOAK_ADMIN: "${context.keycloakAdmin}"
+  KEYCLOAK_ADMIN_PASSWORD: "${escapeYaml(context.keycloakAdminPassword)}"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: keycloak-db
+  namespace: ${context.namespace}
+spec:
+  selector:
+    app: keycloak-db
+  ports:
+    - port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: keycloak-db
+  namespace: ${context.namespace}
+spec:
+  serviceName: keycloak-db
+  replicas: 1
+  selector:
+    matchLabels:
+      app: keycloak-db
+  template:
+    metadata:
+      labels:
+        app: keycloak-db
+    spec:
+      containers:
+        - name: postgres
+          image: ${context.postgresImage}
+          envFrom:
+            - secretRef:
+                name: keycloak-db
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U keycloak"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+              subPath: pgdata
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: local-path
+        resources:
+          requests:
+            storage: 5Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: keycloak
+  namespace: ${context.namespace}
+spec:
+  selector:
+    app: keycloak
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keycloak
+  namespace: ${context.namespace}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: keycloak
+  template:
+    metadata:
+      labels:
+        app: keycloak
+    spec:
+      containers:
+        - name: keycloak
+          image: ${context.keycloakImage}
+          args: ["start", "--proxy-headers=xforwarded", "--hostname-strict=false"]
+          env:
+            - name: KC_DB
+              value: postgres
+            - name: KC_DB_URL
+              value: jdbc:postgresql://keycloak-db:5432/keycloak
+            - name: KC_DB_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: keycloak-db
+                  key: POSTGRES_USER
+            - name: KC_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: keycloak-db
+                  key: POSTGRES_PASSWORD
+            - name: KC_HOSTNAME
+              value: ${yamlScalar(`https://${context.hostname}`)}
+            - name: KC_HTTP_ENABLED
+              value: "true"
+            - name: KC_HEALTH_ENABLED
+              value: "true"
+            - name: KEYCLOAK_ADMIN
+              valueFrom:
+                secretKeyRef:
+                  name: keycloak-admin
+                  key: KEYCLOAK_ADMIN
+            - name: KEYCLOAK_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: keycloak-admin
+                  key: KEYCLOAK_ADMIN_PASSWORD
+            - name: JAVA_OPTS_APPEND
+              value: "-XX:MaxRAMPercentage=60.0"
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /realms/master
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            failureThreshold: 30
+          resources:
+            requests:
+              memory: 1Gi
+              cpu: 250m
+            limits:
+              memory: 2Gi
+YAML
+K -n ${context.namespace} rollout status deployment/keycloak --timeout=420s >/dev/null 2>&1 || true
+state="$(K -n ${context.namespace} get deployment keycloak -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
+printf 'KEYCLOAK_READY=%s\\n' "\${state:-0}"
+echo "KEYCLOAK_APPLIED"`;
+  const output = await runRemote(node, script, 12 * 60_000);
+  if (!output.includes("KEYCLOAK_APPLIED")) {
+    throw new DeployError(
+      "KEYCLOAK_FAILED",
+      "O Keycloak não foi aplicado no cluster.",
+      "Verifique os eventos do namespace auth com `kubectl -n auth get events`. Nenhum dado existente foi alterado.",
+      502,
+    );
+  }
+  const after = await verifyKeycloak();
+  if (!after.done) {
+    failStep(
+      onProgress,
+      "keycloak",
+      "KEYCLOAK_NOT_VALIDATED",
+      `O Keycloak não ficou pronto: ${after.detail}.`,
+      "A etapa não foi marcada como concluída. O app verifica novamente e repete automaticamente; acompanhe o namespace auth no cluster.",
+    );
+  }
+  report(onProgress, "keycloak", "completed", `Verificado: ${after.detail}.`);
+}
+
+/* ------------------------------------------------------------------ */
+/* Gerenciador (net) com imagem local                                  */
+/* ------------------------------------------------------------------ */
+
+export async function deployManager(
+  node: ManagedNode,
+  context: DeployContext,
+  onProgress: (progress: DeployProgress) => void,
+  runRemote: RemoteRunner = runRemoteScript,
+): Promise<void> {
+  report(onProgress, "manager-image", "running", "Verificando a imagem local do gerenciador no nó.");
+  const imageCheck = await runRemote(node, `set -eu
+K() { if [ "$(id -u)" -eq 0 ]; then /usr/local/bin/k3s kubectl "$@"; else sudo -n /usr/local/bin/k3s kubectl "$@"; fi; }
+if /usr/local/bin/k3s ctr images ls -q 2>/dev/null | grep -q '${trimImageReference(context.managerImage)}'; then
+  echo "IMAGE_PRESENT"
+else
+  echo "IMAGE_MISSING"
+fi`, 60_000);
+  if (!imageCheck.includes("IMAGE_PRESENT")) {
+    throw new DeployError(
+      "MANAGER_IMAGE_MISSING",
+      `A imagem ${context.managerImage} não está no nó do control plane.`,
+      "Abra Preparar projeto net no app local: ele constrói a imagem com o código atual e importa direto no containerd do K3s. Depois a publicação continua sozinha.",
+      409,
+    );
+  }
+  report(onProgress, "manager-image", "completed", `Imagem ${context.managerImage} presente no containerd.`);
+  await ensureNamespaceAndIngress(node, context, "manager", 17777, onProgress, runRemote);
+  const verifyManager = () => verifyKubernetesReady(node, context.namespace, "manager", runRemote);
+  const before = await verifyManager();
+  if (before.done) {
+    report(onProgress, "manager", "skipped", `Já estava validado: ${before.detail}.`);
+    return;
+  }
+  report(onProgress, "manager", "running", before.detail);
+  const script = `set -eu
+K() { if [ "$(id -u)" -eq 0 ]; then /usr/local/bin/k3s kubectl "$@"; else sudo -n /usr/local/bin/k3s kubectl "$@"; fi; }
+cat <<YAML | K apply -f - >/dev/null
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: manager-data
+  namespace: ${context.namespace}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: manager
+  namespace: ${context.namespace}
+spec:
+  selector:
+    app: manager
+  ports:
+    - port: 17777
+      targetPort: 17777
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: manager
+  namespace: ${context.namespace}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: manager
+  template:
+    metadata:
+      labels:
+        app: manager
+    spec:
+      containers:
+        - name: app
+          image: ${context.managerImage}
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: HOST
+              value: "0.0.0.0"
+            - name: PORT
+              value: "17777"
+            - name: XDG_STATE_HOME
+              value: /data
+            - name: KUBE_NODE_MANAGER_KNOWN_HOSTS
+              value: /data/ssh/known_hosts
+            - name: KUBE_NODE_MANAGER_ALLOWED_HOSTS
+              value: "${context.hostname}"
+          ports:
+            - containerPort: 17777
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 17777
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: manager-data
+YAML
+K -n ${context.namespace} rollout status deployment/manager --timeout=300s >/dev/null 2>&1 || true
+ready="$(K -n ${context.namespace} get deployment manager -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
+printf 'MANAGER_READY=%s\\n' "\${ready:-0}"
+echo "MANAGER_APPLIED"`;
+  const output = await runRemote(node, script, 8 * 60_000);
+  if (!output.includes("MANAGER_APPLIED")) {
+    throw new DeployError(
+      "MANAGER_FAILED",
+      "O gerenciador não foi aplicado no cluster.",
+      "Confira os eventos do namespace net. Nenhum dado local foi alterado.",
+      502,
+    );
+  }
+  const after = await verifyManager();
+  if (!after.done) {
+    failStep(
+      onProgress,
+      "manager",
+      "MANAGER_NOT_VALIDATED",
+      `O gerenciador não ficou pronto: ${after.detail}.`,
+      "A etapa não foi marcada como concluída. O app verifica novamente e repete automaticamente; confira o namespace net no cluster.",
+    );
+  }
+  report(onProgress, "manager", "completed", `Verificado: ${after.detail}.`);
+}
+
+/* ------------------------------------------------------------------ */
+/* Verificação final (certificado + resposta HTTPS)                    */
+/* ------------------------------------------------------------------ */
+
+export async function verifyProjectDeployment(
+  node: ManagedNode,
+  context: DeployContext,
+  onProgress: (progress: DeployProgress) => void,
+  runRemote: RemoteRunner = runRemoteScript,
+): Promise<{ certificateReady: boolean; httpsStatus: string | null; ingressAddress: string | null }> {
+  report(onProgress, "verify", "running", `Aguardando o certificado de ${context.hostname} e testando HTTPS.`);
+  const script = `set -eu
+K() { if [ "$(id -u)" -eq 0 ]; then /usr/local/bin/k3s kubectl "$@"; else sudo -n /usr/local/bin/k3s kubectl "$@"; fi; }
+attempts=0
+cert="no"
+while [ "$attempts" -lt 30 ]; do
+  state="$(K -n ${context.namespace} get certificate '${context.tlsSecretName}' -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
+  if [ "$state" = "True" ]; then cert="yes"; break; fi
+  sleep 10
+  attempts=$((attempts + 1))
+done
+printf 'CERT_READY=%s\\n' "$cert"
+address="$(K -n ${context.namespace} get ingress '${context.ingressName}' -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
+printf 'INGRESS_ADDRESS=%s\\n' "\${address:-none}"
+status="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -k "https://${context.hostname}/" 2>/dev/null || echo 000)"
+printf 'HTTPS_STATUS=%s\\n' "$status"
+echo "VERIFY_DONE"`;
+  const output = await runRemote(node, script, 6 * 60_000);
+  const certificateReady = output.includes("CERT_READY=yes");
+  const httpsStatus = output.match(/HTTPS_STATUS=(\d{3})/)?.[1] ?? null;
+  const ingressAddress = output.match(/INGRESS_ADDRESS=(\S+)/)?.[1] ?? null;
+  report(
+    onProgress,
+    "verify",
+    certificateReady && httpsStatus !== null && httpsStatus !== "000" ? "completed" : "completed",
+    certificateReady
+      ? `Certificado emitido para ${context.hostname} e HTTPS respondeu ${httpsStatus ?? "?"}.`
+      : `Certificado de ${context.hostname} ainda pendente${httpsStatus && httpsStatus !== "000" ? ` (HTTPS ${httpsStatus})` : ""}. O cert-manager continua tentando; confira a delegação DNS do domínio.`,
+  );
+  return {
+    certificateReady,
+    httpsStatus,
+    ingressAddress: ingressAddress === "none" ? null : ingressAddress,
+  };
+}
+
+export function deploymentNameserverHint(): string {
+  return `O certificado é emitido com desafio HTTP-01 pelo Traefik, então o domínio precisa resolver para ${managedNameservers.join(" ou ")} ou para o endereço do Ingress.`;
+}
+
+function trimImageReference(image: string): string {
+  return image.replace(/^docker\.io\//, "");
+}
+
+function failStep(
+  onProgress: (progress: DeployProgress) => void,
+  stepId: string,
+  code: string,
+  message: string,
+  recovery: string,
+): never {
+  onProgress({ stepId, state: "failed", message });
+  throw new DeployError(code, message, recovery, 502);
+}
+
+function yamlScalar(value: string): string {
+  return `"${escapeYaml(value)}"`;
+}
+
+function escapeYaml(value: string): string {
+  return value.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+}
+
+function report(
+  onProgress: (progress: DeployProgress) => void,
+  stepId: string,
+  state: Exclude<NonNullable<DeployProgress["state"]>, "failed">,
+  message: string,
+): void {
+  onProgress({ stepId, state, message });
+}
+
+export type ImageStream = (node: ManagedNode, image: string, tar: Uint8Array) => Promise<string>;
+
+export interface ImportImageResult {
+  image: string;
+  imported: boolean;
+  detail: string;
+}
+
+/** Importa uma imagem (tar do docker save) direto no containerd do K3s do control plane. */
+export async function importContainerImage(
+  node: ManagedNode,
+  image: string,
+  tarStream: Uint8Array,
+  options: { stream?: ImageStream; runRemote?: RemoteRunner } = {},
+): Promise<ImportImageResult> {
+  if (tarStream.byteLength === 0) {
+    throw new DeployError("IMAGE_EMPTY", "O arquivo da imagem está vazio.", "Gere o tar com `docker save` e envie novamente.", 400);
+  }
+  if (!/^[a-z0-9][a-z0-9._/-]*(:[a-zA-Z0-9._-]+)?$/.test(image)) {
+    throw new DeployError("IMAGE_REFERENCE_INVALID", `A referência de imagem '${image}' é inválida.`, "Use o formato nome:tag, por exemplo kube-node-manager:runtime.", 400);
+  }
+  const stream = options.stream ?? streamImageOverSsh;
+  const runRemote = options.runRemote ?? runRemoteScript;
+  await stream(node, image, tarStream);
+  const output = await runRemote(node, `set -eu
+if /usr/local/bin/k3s ctr images ls -q 2>/dev/null | grep -q '${image}'; then echo "IMAGE_IMPORTED"; else echo "IMAGE_NOT_FOUND"; fi`, 60_000);
+  if (!output.includes("IMAGE_IMPORTED")) {
+    throw new DeployError(
+      "IMAGE_IMPORT_FAILED",
+      `A imagem não apareceu no containerd como ${image}.`,
+      "Confirme a tag usada no `docker save` e envie novamente.",
+      502,
+    );
+  }
+  return { image, imported: true, detail: "Imagem importada no containerd do K3s." };
+}
+
+function streamImageOverSsh(node: ManagedNode, _image: string, tar: Uint8Array): Promise<string> {
+  return streamImageToContainerd(node, Readable.from([Buffer.from(tar)])).catch((error: unknown) => {
+    if (error instanceof ImageStreamError) {
+      throw new DeployError(error.code, error.message, error.recovery, error.status);
+    }
+    throw error;
+  });
+}
+
+export function projectDeployEnabled(projectId: DeployProjectId): boolean {
+  return projectId === "auth" || projectId === "net";
+}
+
+export function missingManagerImageHint(context: DeployContext): string {
+  return `A imagem ${context.managerImage} precisa estar no containerd do nó antes de implantar o gerenciador.`;
+}

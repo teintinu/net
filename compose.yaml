@@ -1,5 +1,6 @@
 services:
   app:
+    image: kube-node-manager:local
     build:
       context: .
       args:
@@ -11,8 +12,17 @@ services:
       PORT: 17777
       XDG_STATE_HOME: /data
       KUBE_NODE_MANAGER_KNOWN_HOSTS: /data/ssh/known_hosts
+      # Build automático da imagem do gerenciador ao preparar o projeto net.
+      KUBE_NODE_MANAGER_BUILD_CONTEXT: /workspace
+      KUBE_NODE_MANAGER_DOCKER_SOCKET: /var/run/docker.sock
+      KUBE_NODE_MANAGER_MANAGER_IMAGE: kube-node-manager:runtime
     volumes:
       - kube-node-manager-data:/data
+      - .:/workspace:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    # Em Linux, defina DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) no .env.
+    group_add:
+      - "${DOCKER_GID:-0}"
     restart: unless-stopped
 
 volumes:

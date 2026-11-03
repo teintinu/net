@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
-import type { ManagedNode } from "./node.ts";
+import { validateNodeInput, type ManagedNode } from "./node.ts";
 import {
   hasManagedSshPrivateKey,
   knownHostsPath,
   sshIdentityArguments,
 } from "./ssh.ts";
+import { clusterApiHostname } from "./cluster.ts";
 
 export interface PreparationResult {
   mode: "control-plane" | "worker" | "already-prepared";
@@ -47,15 +48,26 @@ type RemoteRunner = (
 
 const defaultTimeoutMs = 30_000;
 const installTimeoutMs = 15 * 60_000;
+const serviceRecoveryTimeoutMs = 90_000;
+
+export interface PreparationOptions {
+  /** URL usada no ingresso de workers; padrão é o endpoint comum do cluster. */
+  joinUrl?: string;
+}
 
 export async function prepareKubernetesNode(
   node: ManagedNode,
   nodes: ManagedNode[],
   onProgress: (progress: PreparationProgress) => void = () => {},
   runRemote: RemoteRunner = runRemoteScript,
+  options: PreparationOptions = {},
 ): Promise<PreparationResult> {
+  // Revalida os dados do inventário antes de qualquer mutação remota: os scripts são montados
+  // a partir destes valores e não aceitam conteúdo arbitrário.
+  validateNodeInput({ host: node.host, user: node.user, port: node.port, role: node.role });
   reportStep(onProgress, "ssh-access", "running", "Validando a chave pública e a conexão SSH.");
-  const targetState = await inspectTarget(node, runRemote);
+  let targetState = await inspectTarget(node, runRemote);
+  let recoveredK3sService = false;
   reportStep(onProgress, "ssh-access", "skipped", "Acesso SSH já configurado e validado; etapa manual pulada.");
   reportStep(
     onProgress,
@@ -63,33 +75,64 @@ export async function prepareKubernetesNode(
     "completed",
     "Linux, systemd, arquitetura, curl e privilégio administrativo validados.",
   );
+  if (targetState === "server-stopped" && node.role !== "control-plane") {
+    throw roleMismatchError("control plane", "worker");
+  }
+  if (targetState === "agent-stopped" && node.role !== "worker") {
+    throw roleMismatchError("worker", "control plane");
+  }
+  if (node.role === "worker" && (targetState === "agent-stopped" || targetState === "agent")) {
+    const controlPlane = nodes.find(
+      (candidate) => candidate.host !== node.host && candidate.role === "control-plane",
+    );
+    const desiredJoinUrl = options.joinUrl ?? `https://${clusterApiHostname}:6443`;
+    const configuredJoinUrl = await inspectAgentJoinUrl(node, runRemote);
+    reportStep(
+      onProgress,
+      "k3s-install",
+      "running",
+      configuredJoinUrl === null
+        ? `Agente K3s existente sem URL de ingresso legível; usando ${desiredJoinUrl}.`
+        : `URL de ingresso configurada no agente: ${configuredJoinUrl} (esperada: ${desiredJoinUrl}).`,
+    );
+    if (controlPlane && configuredJoinUrl !== null && configuredJoinUrl !== desiredJoinUrl) {
+      await repairAgentJoinUrl(node, controlPlane, desiredJoinUrl, onProgress, runRemote);
+      targetState = "agent";
+      recoveredK3sService = true;
+    }
+  }
+  if (targetState === "server-stopped" || targetState === "agent-stopped") {
+    const service = targetState === "server-stopped" ? "k3s" : "k3s-agent";
+    await recoverStoppedService(node, service, onProgress, runRemote);
+    recoveredK3sService = true;
+    targetState = targetState === "server-stopped" ? "server" : "agent";
+  }
   if (targetState === "server") {
     if (node.role !== "control-plane") {
-      throw preparationError(
-        "K3S_ROLE_MISMATCH",
-        `Este nó já executa um control plane, mas está marcado como worker no inventário.`,
-        "Corrija a função no inventário antes de continuar. O app não converte automaticamente um control plane em worker.",
-        409,
-      );
+      throw roleMismatchError("control plane", "worker");
     }
-    reportStep(onProgress, "k3s-install", "skipped", "K3s control plane já está instalado e ativo.");
+    reportStep(
+      onProgress,
+      "k3s-install",
+      recoveredK3sService ? "completed" : "skipped",
+      recoveredK3sService
+        ? "Serviço K3s control plane retomado; instalação existente preservada."
+        : "K3s control plane já está instalado e ativo.",
+    );
     await configureClusterFirewalls(node, [node], onProgress, runRemote);
     reportStep(onProgress, "cluster-ready", "running", "Validando o control plane existente.");
     await runRemote(node, buildControlPlaneVerifyScript(), defaultTimeoutMs);
     reportStep(onProgress, "cluster-ready", "completed", "Control plane respondeu ao kubectl e está Ready.");
     return {
       mode: "already-prepared",
-      message: `O control plane ${node.host} já tem K3s ativo; o firewall foi configurado e o cluster não foi reinstalado.`,
+      message: recoveredK3sService
+        ? `O serviço K3s do control plane ${node.host} foi retomado e validado; a instalação existente foi preservada.`
+        : `O control plane ${node.host} já tem K3s ativo; o firewall foi configurado e o cluster não foi reinstalado.`,
     };
   }
   if (targetState === "agent") {
     if (node.role !== "worker") {
-      throw preparationError(
-        "K3S_ROLE_MISMATCH",
-        `Este nó já executa um worker, mas está marcado como control plane no inventário.`,
-        "Corrija a função no inventário antes de continuar. O app não converte automaticamente um worker em control plane.",
-        409,
-      );
+      throw roleMismatchError("worker", "control plane");
     }
     const controlPlane = nodes.find(
       (candidate) => candidate.host !== node.host && candidate.role === "control-plane",
@@ -104,7 +147,14 @@ export async function prepareKubernetesNode(
     }
     try {
       await configureClusterFirewalls(node, nodes, onProgress, runRemote);
-      reportStep(onProgress, "k3s-install", "skipped", "Serviço K3s agent já está instalado e ativo.");
+      reportStep(
+        onProgress,
+        "k3s-install",
+        recoveredK3sService ? "completed" : "skipped",
+        recoveredK3sService
+          ? "Serviço K3s agent retomado; instalação existente preservada."
+          : "Serviço K3s agent já está instalado e ativo.",
+      );
       reportStep(onProgress, "cluster-ready", "running", `Validando ${node.host} no cluster.`);
       await runRemote(controlPlane, buildWorkerVerifyScript(node.host), defaultTimeoutMs);
       reportStep(onProgress, "cluster-ready", "completed", `${node.host} já aparece Ready no cluster.`);
@@ -113,14 +163,16 @@ export async function prepareKubernetesNode(
     }
     return {
       mode: "already-prepared",
-      message: `O worker ${node.host} já tem K3s ativo; firewall configurado e membership validado.`,
+      message: recoveredK3sService
+        ? `O serviço K3s agent de ${node.host} foi retomado e sua participação no cluster foi validada.`
+        : `O worker ${node.host} já tem K3s ativo; firewall configurado e membership validado.`,
     };
   }
-  if (targetState === "stopped") {
+  if (targetState === "stopped" || targetState === "partial") {
     throw preparationError(
       "K3S_SERVICE_STOPPED",
-      "Foi encontrada uma instalação K3s incompleta ou parada neste nó.",
-      "Verifique o estado remoto com `sudo systemctl status k3s k3s-agent` antes de tentar novamente; o app não sobrescreve instalações existentes.",
+      "Foi detectada uma instalação K3s parada ou incompleta, mas o app não conseguiu identificar com segurança qual serviço corresponde a este nó.",
+      "O app não alterou a instalação. Confira os serviços k3s e k3s-agent e corrija a inconsistência; depois, o app poderá retomar a preparação sem reinstalar o K3s.",
       409,
     );
   }
@@ -176,11 +228,17 @@ export async function prepareKubernetesNode(
     );
   }
 
-  reportStep(onProgress, "k3s-install", "running", `Ingressando ${node.host} no cluster como worker.`);
+  const joinUrl = options.joinUrl ?? `https://${clusterApiHostname}:6443`;
+  reportStep(
+    onProgress,
+    "k3s-install",
+    "running",
+    `Ingressando ${node.host} no cluster como worker via ${joinUrl}.`,
+  );
   try {
     await runRemote(
       node,
-      buildWorkerInstallScript(controlPlane.host, node.host, token),
+      buildWorkerInstallScript(joinUrl, node.host, token),
       installTimeoutMs,
     );
     reportStep(onProgress, "k3s-install", "completed", "Instalação do K3s agent concluída.");
@@ -207,9 +265,11 @@ async function configureClusterFirewalls(
   runRemote: RemoteRunner,
 ): Promise<void> {
   const controlPlane = nodes.find((candidate) => candidate.role === "control-plane");
+  // Só o nó que está sendo preparado e o control plane participam: nós offline não bloqueiam o ingresso.
+  // O control plane vem primeiro para que as regras dele existam antes do ingresso do worker.
   const participants = target.role === "control-plane"
     ? [target]
-    : nodes;
+    : [...(controlPlane && controlPlane.host !== target.host ? [controlPlane] : []), target];
   if (!controlPlane && target.role !== "control-plane") {
     throw preparationError(
       "K3S_CONTROL_PLANE_NOT_FOUND",
@@ -280,7 +340,7 @@ async function configureClusterFirewalls(
 async function inspectTarget(
   node: ManagedNode,
   runRemote: RemoteRunner,
-): Promise<"new" | "server" | "agent" | "stopped"> {
+): Promise<"new" | "server" | "agent" | "server-stopped" | "agent-stopped" | "stopped" | "partial"> {
   let output: string;
   try {
     output = await runRemote(node, targetInspectionScript, defaultTimeoutMs);
@@ -290,7 +350,10 @@ async function inspectTarget(
   const state = output.trim().split("\n").at(-1);
   if (state === "K3S_SERVER_ACTIVE") return "server";
   if (state === "K3S_AGENT_ACTIVE") return "agent";
+  if (state === "K3S_SERVER_STOPPED") return "server-stopped";
+  if (state === "K3S_AGENT_STOPPED") return "agent-stopped";
   if (state === "K3S_STOPPED") return "stopped";
+  if (state === "K3S_PARTIAL_INSTALLATION") return "partial";
   if (state === "READY_FOR_K3S") return "new";
   if (state === "UNSUPPORTED_OS") {
     throw preparationError(
@@ -361,21 +424,186 @@ if [ "$(id -u)" -ne 0 ] && { ! command -v sudo >/dev/null 2>&1 || ! sudo -n true
   echo "SUDO_UNAVAILABLE"
   exit 0
 fi
+server_unit="$(systemctl show --property=LoadState --value k3s 2>/dev/null || true)"
+agent_unit="$(systemctl show --property=LoadState --value k3s-agent 2>/dev/null || true)"
+if systemctl is-active --quiet k3s; then echo "K3S_SERVER_ACTIVE"; exit 0; fi
+if systemctl is-active --quiet k3s-agent; then echo "K3S_AGENT_ACTIVE"; exit 0; fi
 if [ -x /usr/local/bin/k3s ]; then
-  if systemctl is-active --quiet k3s; then
-    echo "K3S_SERVER_ACTIVE"
-  elif systemctl is-active --quiet k3s-agent; then
-    echo "K3S_AGENT_ACTIVE"
+  if [ "$server_unit" = loaded ] && [ "$agent_unit" != loaded ]; then
+    echo "K3S_SERVER_STOPPED"
+  elif [ "$agent_unit" = loaded ] && [ "$server_unit" != loaded ]; then
+    echo "K3S_AGENT_STOPPED"
   else
     echo "K3S_STOPPED"
   fi
   exit 0
 fi
+if [ "$server_unit" = loaded ] || [ "$agent_unit" = loaded ]; then
+  echo "K3S_PARTIAL_INSTALLATION"
+  exit 0
+fi
 echo "READY_FOR_K3S"`;
+
+/** Lê a URL de ingresso configurada no agente existente (somente leitura). */
+async function inspectAgentJoinUrl(
+  node: ManagedNode,
+  runRemote: RemoteRunner,
+): Promise<string | null> {
+  const output = await runRemote(node, `set -eu
+if [ ! -f /etc/systemd/system/k3s-agent.service.env ]; then exit 0; fi
+grep -h '^K3S_URL=' /etc/systemd/system/k3s-agent.service.env | head -n 1 | cut -d= -f2-`, defaultTimeoutMs)
+    .catch(() => "");
+  // O arquivo de ambiente pode citar o valor com aspas simples ou duplas.
+  const value = output.trim().replace(/^["']+/, "").replace(/["']+$/, "");
+  return value.startsWith("https://") ? value : null;
+}
+
+/**
+ * Corrige um k3s-agent já instalado cuja URL de ingresso não corresponde ao endpoint
+ * atual (causa de "activating" eterno quando o hostname público não resolve para o
+ * control plane). Reescreve apenas K3S_URL/K3S_TOKEN e reinicia o agente — sem reinstalar
+ * o K3s nem apagar dados do nó.
+ */
+async function repairAgentJoinUrl(
+  node: ManagedNode,
+  controlPlane: ManagedNode,
+  joinUrl: string,
+  onProgress: (progress: PreparationProgress) => void,
+  runRemote: RemoteRunner,
+): Promise<void> {
+  reportStep(
+    onProgress,
+    "k3s-install",
+    "running",
+    `Ajustando a URL de ingresso do agente existente para ${joinUrl} e reiniciando o serviço.`,
+  );
+  let token: string;
+  try {
+    token = (await runRemote(controlPlane, buildJoinTokenScript(), defaultTimeoutMs)).trim();
+  } catch (error) {
+    throw mapRemotePreparationFailure(error, "obtenção do token de ingresso");
+  }
+  if (!isValidJoinToken(token)) {
+    throw preparationError(
+      "K3S_JOIN_TOKEN_UNAVAILABLE",
+      `Não foi possível obter um token de ingresso válido em ${controlPlane.host}.`,
+      "Confirme que o serviço K3s está ativo no control plane. O token não é exibido nem salvo pelo app.",
+      409,
+    );
+  }
+  const tokenBase64 = Buffer.from(token, "utf8").toString("base64");
+  let output: string;
+  try {
+    output = await runRemote(node, buildAgentRepairScript(joinUrl, tokenBase64), installTimeoutMs);
+  } catch (error) {
+    throw mapRemotePreparationFailure(error, "correção do agente K3s");
+  }
+  if (!output.includes("K3S_AGENT_ACTIVE")) {
+    throw preparationError(
+      "K3S_AGENT_REPAIR_FAILED",
+      "O agente K3s não ficou ativo mesmo após a correção da URL de ingresso.",
+      "A instalação existente foi preservada. Verifique no VPS o resultado do serviço e a conectividade TCP/6443 com o control plane; o app repete a correção automaticamente.",
+      502,
+    );
+  }
+  reportStep(
+    onProgress,
+    "k3s-install",
+    "completed",
+    `Agente K3s reconfigurado para ${joinUrl} e ativo; instalação existente preservada.`,
+  );
+}
+
+function buildAgentRepairScript(joinUrl: string, tokenBase64: string): string {
+  return `set -eu
+umask 077
+cat > /etc/systemd/system/k3s-agent.service.env <<ENV
+K3S_URL=${joinUrl}
+K3S_TOKEN=$(printf '%s' '${tokenBase64}' | base64 -d)
+ENV
+chmod 0600 /etc/systemd/system/k3s-agent.service.env
+systemctl daemon-reload
+systemctl restart k3s-agent >/dev/null 2>&1 || true
+attempts=0
+while [ "$attempts" -lt 30 ]; do
+  if systemctl is-active --quiet k3s-agent; then echo "K3S_AGENT_ACTIVE"; exit 0; fi
+  sleep 2
+  attempts=$((attempts + 1))
+done
+echo "K3S_AGENT_REPAIR_FAILED"
+exit 0`;
+}
+
+async function recoverStoppedService(
+  node: ManagedNode,
+  service: "k3s" | "k3s-agent",
+  onProgress: (progress: PreparationProgress) => void,
+  runRemote: RemoteRunner,
+): Promise<void> {
+  reportStep(
+    onProgress,
+    "k3s-install",
+    "running",
+    `Tentando retomar o serviço ${service} existente, sem reinstalar o K3s.`,
+  );
+  let output: string;
+  try {
+    output = await runRemote(
+      node,
+      buildServiceRecoveryScript(service),
+      serviceRecoveryTimeoutMs,
+    );
+  } catch (error) {
+    throw mapRemotePreparationFailure(error, `retomada do serviço ${service}`);
+  }
+  if (output.trim().endsWith(`K3S_SERVICE_ACTIVE=${service}`)) {
+    reportStep(
+      onProgress,
+      "k3s-install",
+      "completed",
+      `Serviço ${service} retomado e validado; a instalação existente foi preservada.`,
+    );
+    return;
+  }
+  const details = output.trim().split(/\r?\n/).at(-1);
+  throw preparationError(
+    "K3S_SERVICE_RECOVERY_FAILED",
+    `O app tentou iniciar ${service}, mas o serviço não ficou ativo${details?.startsWith("K3S_SERVICE_START_FAILED=") ? ` (${details.slice("K3S_SERVICE_START_FAILED=".length)})` : ""}.`,
+    "A instalação não foi reinstalada nem removida. Corrija a causa indicada no estado do serviço e execute Preparar nó novamente; o app repetirá a validação antes de qualquer alteração.",
+    502,
+  );
+}
+
+function buildServiceRecoveryScript(service: "k3s" | "k3s-agent"): string {
+  return `set -eu
+if ! systemctl show --property=LoadState --value '${service}' 2>/dev/null | grep -Fxq loaded; then
+  echo "K3S_SERVICE_START_FAILED=unit-not-loaded"
+  exit 0
+fi
+systemctl start '${service}' >/dev/null 2>&1 || true
+if systemctl is-active --quiet '${service}'; then
+  echo "K3S_SERVICE_ACTIVE=${service}"
+  exit 0
+fi
+active_state="$(systemctl show --property=ActiveState --value '${service}' 2>/dev/null || echo unknown)"
+sub_state="$(systemctl show --property=SubState --value '${service}' 2>/dev/null || echo unknown)"
+result="$(systemctl show --property=Result --value '${service}' 2>/dev/null || echo unknown)"
+exit_status="$(systemctl show --property=ExecMainStatus --value '${service}' 2>/dev/null || echo unknown)"
+printf 'K3S_SERVICE_START_FAILED=active:%s,sub:%s,result:%s,exit:%s\\n' "$active_state" "$sub_state" "$result" "$exit_status"`;
+}
+
+function roleMismatchError(existingRole: "control plane" | "worker", expectedRole: "control plane" | "worker"): PreparationError {
+  return preparationError(
+    "K3S_ROLE_MISMATCH",
+    `Este nó já tem um serviço K3s de ${existingRole}, mas está marcado como ${expectedRole} no inventário.`,
+    "Corrija a função no inventário ou resolva a instalação remota manualmente antes de tentar novamente. O app não converte automaticamente uma instalação existente.",
+    409,
+  );
+}
 
 function buildControlPlaneInstallScript(host: string): string {
   return `set -eu
-INSTALL_K3S_EXEC="server --tls-san ${host} --node-name ${host}" sh -c 'curl -sfL https://get.k3s.io | sh -'`;
+INSTALL_K3S_EXEC="server --tls-san ${clusterApiHostname} --tls-san ${host} --node-name ${host}" sh -c 'curl -sfL https://get.k3s.io | sh -'`;
 }
 
 function buildControlPlaneVerifyScript(): string {
@@ -390,10 +618,18 @@ token=$(/usr/local/bin/k3s kubectl get nodes --no-headers >/dev/null && cat /var
 printf '%s' "$token"`;
 }
 
-function buildWorkerInstallScript(host: string, nodeHost: string, token: string): string {
+function buildWorkerInstallScript(joinUrl: string, nodeHost: string, token: string): string {
   const tokenBase64 = Buffer.from(token, "utf8").toString("base64");
+  if (!/^https:\/\/[a-z0-9.-]+:6443$/i.test(joinUrl)) {
+    throw new PreparationError({
+      code: "K3S_JOIN_URL_INVALID",
+      message: "A URL de ingresso do worker é inválida.",
+      recovery: "Cadastre o control plane e verifique o endpoint do cluster; nenhuma alteração foi feita.",
+      status: 500,
+    });
+  }
   return `set -eu
-K3S_URL="https://${host}:6443"
+K3S_URL="${joinUrl}"
 K3S_TOKEN="$(printf '%s' '${tokenBase64}' | base64 -d)"
 INSTALL_K3S_EXEC="agent --node-name ${nodeHost}"
 export K3S_URL K3S_TOKEN INSTALL_K3S_EXEC
@@ -402,13 +638,13 @@ sh -c 'curl -sfL https://get.k3s.io | sh -'`;
 
 function buildWorkerVerifyScript(nodeHost: string): string {
   return `set -eu
-/usr/local/bin/k3s kubectl wait --for=condition=Ready node '${nodeHost}' --timeout=180s`;
+/usr/local/bin/k3s kubectl wait --for=condition=Ready node ${shellQuote(nodeHost)} --timeout=180s`;
 }
 
 function buildUfwConfigurationScript(node: ManagedNode, peers: ManagedNode[]): string {
   const resolvePeers = peers.map((peer, index) => {
     const number = index + 1;
-    return `peer_addresses_${number}="$(getent ahostsv4 '${peer.host}' | awk '{print $1}' | sort -u)"
+    return `peer_addresses_${number}="$(getent ahostsv4 ${shellQuote(peer.host)} | awk '{print $1}' | sort -u)"
 if [ -z "$peer_addresses_${number}" ]; then
   echo "FIREWALL_PEER_DNS_FAILED"
   exit 0
@@ -447,7 +683,7 @@ function buildUfwValidationScript(node: ManagedNode, peers: ManagedNode[]): stri
     const apiRule = node.role === "control-plane"
       ? `printf '%s\\n' "$firewall_status" | grep -F "$peer_ip" | grep -Fq '6443/tcp' || exit 0`
       : ":";
-    return `peer_addresses_${number}="$(getent ahostsv4 '${peer.host}' | awk '{print $1}' | sort -u)"
+    return `peer_addresses_${number}="$(getent ahostsv4 ${shellQuote(peer.host)} | awk '{print $1}' | sort -u)"
 if [ -z "$peer_addresses_${number}" ]; then
   echo "FIREWALL_NEEDS_CONFIGURATION"
   exit 0
@@ -482,6 +718,10 @@ function reportStep(
   message: string,
 ): void {
   onProgress({ stepId, state, phase: stepId, message });
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 function isValidJoinToken(token: string): boolean {
