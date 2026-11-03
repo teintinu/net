@@ -39,8 +39,6 @@ export interface ProjectReadiness {
   project: ManagedProject;
   ready: boolean;
   steps: PreparationStep[];
-  /** Próximas fases (não bloqueantes), fora do fluxo de preparação. */
-  futurePhases: PreparationStep[];
 }
 
 export interface ReadinessInputs {
@@ -75,12 +73,10 @@ export function assessProjectReadiness(
   const steps = zone
     ? buildDnsProjectSteps(project, zone, nodes, inputs)
     : buildGenericSteps(project, nodes, inputs);
-  const blocking = steps.filter((step) => step.kind !== "info");
   return {
     project,
-    ready: blocking.every((step) => step.state === "validated"),
-    steps: blocking,
-    futurePhases: steps.filter((step) => step.kind === "info"),
+    ready: steps.every((step) => step.state === "validated"),
+    steps,
   };
 }
 
@@ -376,20 +372,6 @@ function buildDnsProjectSteps(
         resolution: "Configure o SMTP do Gmail no console do Keycloak com uma senha de app. O app confere o realm e valida a etapa sozinho.",
       }]
       : []),
-    {
-      id: "future-phases",
-      title: "Próximas fases (não bloqueiam a preparação)",
-      state: "pending",
-      kind: "info",
-      detail: [
-        "VPN WireGuard para o endpoint privado k8s.hoda5.com:6443.",
-        project.id === "net"
-          ? "Roles dns.hoda5.com:dns-admin / net.teintinu.com:k8s-admin no gerenciador."
-          : "",
-        "Backup/restauração por projeto e políticas de agendamento de workloads.",
-      ].filter(Boolean).join(" "),
-      resolution: "Não é necessário para publicar; será implementado nas próximas fases.",
-    },
   ];
 }
 
@@ -427,14 +409,6 @@ function buildGenericSteps(
         ? `${project.hostname} responde HTTPS ${publication!.httpsStatus}.`
         : "O app publica o projeto automaticamente quando os pré-requisitos de DNS estiverem prontos.",
       resolution: "Nada a fazer: o app publica assim que o DNS do projeto estiver válido. Se ficar pendente, conclua as etapas anteriores.",
-    },
-    {
-      id: "future-phases",
-      title: "Próximas fases (não bloqueiam a preparação)",
-      state: "pending",
-      kind: "info",
-      detail: "Backup/restauração e operação contínua por projeto.",
-      resolution: "Não é necessário para publicar; será implementado nas próximas fases.",
     },
   ];
 }

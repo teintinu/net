@@ -157,7 +157,6 @@ interface ProjectReadiness {
   project: Project;
   ready: boolean;
   steps: ProjectPrepStep[];
-  futurePhases: ProjectPrepStep[];
 }
 
 interface ZoneSummary {
@@ -2117,16 +2116,6 @@ function App() {
                 })}
               </ol>
 
-              {projectReadiness.futurePhases.length > 0 ? (
-                <details className="rounded-lg border border-slate-800 bg-slate-950/40 p-3">
-                  <summary className="cursor-pointer text-[11px] font-medium text-slate-400">
-                    Próximas fases (não bloqueiam a publicação)
-                  </summary>
-                  {projectReadiness.futurePhases.map((phase) => (
-                    <p key={phase.id} className="mt-2 text-[11px] leading-relaxed text-slate-500">{phase.detail}</p>
-                  ))}
-                </details>
-              ) : null}
 
               {projectActionError ? (
                 <p role="alert" className="rounded-lg border border-amber-400/20 bg-amber-400/5 p-3 text-xs leading-relaxed text-amber-100">{projectActionError}</p>

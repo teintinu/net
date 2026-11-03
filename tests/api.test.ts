@@ -49,6 +49,34 @@ $TTL 3600
 `;
 }
 
+describe("catálogo de projetos", () => {
+  test("reflete a publicação real no status do card", async () => {
+    const inventory = makeInventory();
+    const handler = makeHandler(inventory);
+
+    const empty = await handler(new Request("http://localhost/api/projects"));
+    expect(await empty.json()).toMatchObject({
+      projects: [
+        { id: "auth", status: "not-prepared" },
+        { id: "net", status: "not-prepared" },
+      ],
+    });
+
+    inventory.setSetting("project-publications", JSON.stringify({
+      auth: { projectId: "auth", hostname: "auth.hoda5.com", state: "published" },
+      net: { projectId: "net", hostname: "net.teintinu.com", state: "waiting-certificate" },
+    }));
+
+    const published = await handler(new Request("http://localhost/api/projects"));
+    expect(await published.json()).toMatchObject({
+      projects: [
+        { id: "auth", status: "ready" },
+        { id: "net", status: "preparing" },
+      ],
+    });
+  });
+});
+
 describe("createApiHandler", () => {
   test("returns the persisted project catalog and private cluster endpoint", async () => {
     const handler = makeHandler(makeInventory());
@@ -90,9 +118,6 @@ describe("createApiHandler", () => {
         steps: expect.arrayContaining([
           expect.objectContaining({ id: "nodes-ready", state: "blocked" }),
           expect.objectContaining({ id: "delegation-ns", kind: "manual" }),
-        ]),
-        futurePhases: expect.arrayContaining([
-          expect.objectContaining({ id: "future-phases" }),
         ]),
       },
     });

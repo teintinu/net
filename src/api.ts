@@ -11,6 +11,7 @@ import {
 } from "./ssh.ts";
 import { explainSshFailure } from "./errors.ts";
 import { clusterApiEndpoint } from "./cluster.ts";
+import { projectStatusFromPublicationState } from "./projects.ts";
 import {
   defaultManagerAllowedEmails,
   ensureManagerOidcClient,
@@ -470,8 +471,14 @@ export function createApiHandler(
       }
 
       if (url.pathname === "/api/projects" && request.method === "GET") {
+        const publicationStates = new Map<string, string>(
+          readProjectPublications(inventory).map((publication) => [String(publication.projectId), publication.state]),
+        );
         return json({
-          projects: inventory.listProjects(),
+          projects: inventory.listProjects().map((project) => ({
+            ...project,
+            status: projectStatusFromPublicationState(publicationStates.get(project.id)),
+          })),
           clusterApiEndpoint,
         });
       }

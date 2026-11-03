@@ -276,8 +276,6 @@ describe("assessProjectReadiness", () => {
     expect(requirement(readiness, "keycloak-smtp").state).toBe("pending");
     expect(requirement(readiness, "keycloak-security").kind).toBe("auto");
     expect(requirement(readiness, "keycloak-smtp").kind).toBe("manual");
-    expect(readiness.futurePhases).toHaveLength(1);
-    expect(readiness.futurePhases[0]!.detail).toContain("VPN WireGuard");
     expect(requirement(readiness, "glue-records").kind).toBe("manual");
     expect(requirement(readiness, "delegation-ns").manualInstructions).toContain("Nameservers");
     expect(requirement(readiness, "delegation-ns").manualInstructions).toContain("ns1.hoda5.com");
@@ -313,7 +311,6 @@ describe("assessProjectReadiness", () => {
       .toContain("ns1.hoda5.com");
     expect(readiness.steps.some(({ id }) => id === "glue-records")).toBe(false);
     expect(readiness.ready).toBe(false);
-    expect(readiness.futurePhases.map(({ id }) => id)).toEqual(["future-phases"]);
   });
 
   test("validates every automatic step from service, health and publication evidence", () => {

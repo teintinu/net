@@ -30,3 +30,17 @@ export const initialProjects: ReadonlyArray<
     description: "Gerenciador Kubernetes e DNS autoritativo com login obrigatório e controle administrativo.",
   },
 ];
+
+/**
+ * O card de projetos resume a implantação: só é "Pronto" quando a publicação
+ * foi confirmada (certificado + HTTPS + DNS). O wizard segue mostrando os
+ * passos finos, inclusive os que ainda faltam.
+ */
+export function projectStatusFromPublicationState(
+  state: string | null | undefined,
+): ProjectStatus {
+  if (!state) return "not-prepared";
+  if (state === "published") return "ready";
+  if (state === "failed") return "failed";
+  return "preparing";
+}
