@@ -124,6 +124,20 @@ variáveis em inglês.
   Ingress gera impasse — só `net.teintinu.com` tinha registro pré-criado no bootstrap, e
   `auth.hoda5.com` ficava eternamente em "Aguardando o registrador". O `convergePublications` implanta,
   reconcilia o DNS e só então confere certificado/HTTPS.
+- Autenticação do gerenciador publicado: OIDC (authorization code + PKCE) com o client
+  `net-teintinu-manager`, sessão em cookie HMAC `HttpOnly/Secure/SameSite=Lax` e lista de e-mails
+  permitidos. O app local em loopback continua sem login; a autenticação só liga quando as variáveis
+  `KUBE_NODE_MANAGER_OIDC_*` existem no deployment. A verificação é externa: `GET /api/projects` sem
+  sessão precisa responder 401.
+- Depois da migração do inventário para o PVC do manager publicado, o app local roda com
+  `KUBE_NODE_MANAGER_DISABLE_SCHEDULERS=1` (console/build) e o publicado executa os schedulers. Nunca
+  manter os dois com schedulers ativos; o wizard local ainda pode convergir sob demanda.
+- Automação do Keycloak usa a conta de serviço `knm-automation` (client credentials, roles
+  `manage-realm`, `manage-clients`, `manage-users`, `view-users`), criada antes de o MFA ser exigido
+  para o usuário humano. Nunca condicionar a automação ao login interativo do admin.
+- Endurecimento do realm: cadastro público desativado, brute force, política de senha e
+  `CONFIGURE_TOTP` para a conta autorizada. SMTP é etapa manual verificada automaticamente (senha de
+  app do Gmail fornecida pelo usuário).
 - Keycloak precisa de `limits.memory: 2Gi` (com `JAVA_OPTS_APPEND=-XX:MaxRAMPercentage=60`): 1Gi é
   OOMKilled no startup e o pod entra em CrashLoopBackOff.
 - Papel de control plane pode estar errado no inventário: `detectAndFixControlPlane` confere

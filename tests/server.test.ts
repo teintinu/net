@@ -31,4 +31,59 @@ describe("createServerHandler", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("Cache-Control")).toBe("no-cache");
   });
+
+  test("reports where the panel runs in the session endpoint", async () => {
+    const handler = createServerHandler(emptyInventory());
+    const previous = process.env.KUBE_NODE_MANAGER_RUNTIME;
+    try {
+      delete process.env.KUBE_NODE_MANAGER_RUNTIME;
+      const local = await handler(new Request("http://localhost/api/auth/session"));
+      expect(local.status).toBe(200);
+      expect(await local.json()).toMatchObject({
+        authentication: "none",
+        runtime: { kind: "local", label: "local", webLabel: "Web app local" },
+      });
+
+      process.env.KUBE_NODE_MANAGER_RUNTIME = "kubernetes";
+      const clustered = await handler(new Request("http://localhost/api/auth/session"));
+      expect(await clustered.json()).toMatchObject({
+        runtime: { kind: "kubernetes", label: "cluster", webLabel: "Web app no cluster" },
+      });
+    } finally {
+      if (previous === undefined) delete process.env.KUBE_NODE_MANAGER_RUNTIME;
+      else process.env.KUBE_NODE_MANAGER_RUNTIME = previous;
+    }
+  });
+
+  test("força HTTPS antes de iniciar o login, para o cookie Secure não ser descartado", async () => {
+    const oidcEnv: Record<string, string> = {
+      KUBE_NODE_MANAGER_OIDC_ISSUER: "https://auth.hoda5.com/realms/master",
+      KUBE_NODE_MANAGER_OIDC_CLIENT_ID: "net-teintinu-manager",
+      KUBE_NODE_MANAGER_OIDC_CLIENT_SECRET: "client-secret",
+      KUBE_NODE_MANAGER_OIDC_PUBLIC_URL: "https://net.teintinu.com",
+      KUBE_NODE_MANAGER_OIDC_SESSION_SECRET: "session-secret",
+      KUBE_NODE_MANAGER_OIDC_ALLOWED_EMAILS: "josefernandotolentino@gmail.com",
+    };
+    const previous = Object.fromEntries(Object.keys(oidcEnv).map((key) => [key, process.env[key]]));
+    try {
+      Object.assign(process.env, oidcEnv);
+      const handler = createServerHandler(emptyInventory());
+
+      const insecure = await handler(new Request("http://net.teintinu.com/auth/login?next=/projetos"));
+      expect(insecure.status).toBe(308);
+      expect(insecure.headers.get("location")).toBe("https://net.teintinu.com/auth/login?next=/projetos");
+
+      const secure = await handler(new Request("http://net.teintinu.com/auth/login", {
+        headers: { "x-forwarded-proto": "https" },
+      }));
+      expect(secure.status).toBe(302);
+      expect(secure.headers.get("location")).toContain("https://auth.hoda5.com/");
+      expect(secure.headers.get("set-cookie")).toContain("Secure");
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
 });

@@ -28,6 +28,19 @@ import {
 
 type Role = "control-plane" | "worker";
 type DnsNodeRole = "none" | "ns1" | "ns2";
+
+interface AuthSession {
+  authentication: string;
+  email: string | null;
+  name: string | null;
+  runtime?: {
+    kind: "local" | "kubernetes";
+    schedulersEnabled: boolean;
+    label: string;
+    webLabel: string;
+    description: string;
+  };
+}
 type ProjectStatus = "not-prepared" | "preparing" | "ready" | "failed";
 type ProjectKind = "identity" | "cluster-manager";
 type SshStatus = { state: "online" | "not-configured" | "offline"; detail?: string };
@@ -434,6 +447,7 @@ function App() {
   const [dnsOperations, setDnsOperations] = useState<DnsServiceOperationView[]>([]);
   const [deployOperation, setDeployOperation] = useState<DeployOperationView | null>(null);
   const [managerImage, setManagerImage] = useState<ManagerImagePayload | null>(null);
+  const [authSession, setAuthSession] = useState<AuthSession | null>(null);
   const [keycloakCredentials, setKeycloakCredentials] = useState<KeycloakCredentials | null>(null);
   const [keycloakCredentialsError, setKeycloakCredentialsError] = useState("");
   const [keycloakCredentialsBusy, setKeycloakCredentialsBusy] = useState(false);
@@ -1390,6 +1404,13 @@ function App() {
   }, [prepareTarget?.host, sshKeyStatus.generated]);
 
   useEffect(() => {
+    void fetch("/api/auth/session", { cache: "no-store" })
+      .then(async (response) => response.ok ? await response.json() : null)
+      .then((body) => { if (body) setAuthSession(body as AuthSession); })
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
     if (!projectPreparationTarget || projectPreparationTarget.id !== "net") return;
     const timer = window.setInterval(() => { void loadManagerImage(); }, 2500);
     return () => window.clearInterval(timer);
@@ -1409,6 +1430,9 @@ function App() {
   const offlineCount = dashboard?.network.sshOffline ?? 0;
   const sshNotConfiguredCount = dashboard?.network.sshNotConfigured ?? 0;
 
+  const runtime = authSession?.runtime ?? null;
+  const runtimeInCluster = runtime?.kind === "kubernetes";
+
   return (
     <main className="min-h-screen px-4 py-6 text-slate-100 sm:px-8 sm:py-10">
       <div className="mx-auto max-w-7xl">
@@ -1420,7 +1444,10 @@ function App() {
             <div>
               <div className="flex items-center gap-2">
                 <h1 className="text-lg font-semibold tracking-tight">node<span className="text-emerald-300">craft</span></h1>
-                <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.16em] text-slate-400">local</span>
+                <span
+                  title={runtime?.description ?? "Detectando onde o painel executa"}
+                  className={`rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.16em] ${runtimeInCluster ? "border-emerald-700/50 bg-emerald-400/5 text-emerald-200" : "border-slate-700 bg-slate-900 text-slate-400"}`}
+                >{runtime?.label ?? "…"}</span>
               </div>
               <p className="mt-0.5 text-xs text-slate-500">Kubernetes infrastructure manager</p>
             </div>
@@ -1434,10 +1461,20 @@ function App() {
               <ShieldCheck size={15} />
               Acesso SSH
             </button>
-            <div className="hidden items-center gap-2 rounded-full border border-slate-800 bg-slate-900/70 px-3 py-2 text-xs text-slate-400 sm:flex">
+            <div
+              title={runtime?.description ?? "Detectando onde o painel executa"}
+              className="hidden items-center gap-2 rounded-full border border-slate-800 bg-slate-900/70 px-3 py-2 text-xs text-slate-400 sm:flex"
+            >
               <span className="size-1.5 rounded-full bg-emerald-400 shadow-[0_0_10px_#34d399]" />
-              Web app local
+              {runtime?.webLabel ?? "Verificando execução"}
             </div>
+            {authSession?.authentication === "keycloak" && authSession.email ? (
+              <div className="hidden items-center gap-2 rounded-full border border-emerald-700/50 bg-emerald-400/5 px-3 py-2 text-xs text-emerald-200 sm:flex">
+                <ShieldCheck size={13} />
+                {authSession.email}
+                <a href="/auth/logout" className="ml-1 text-emerald-300 underline-offset-2 hover:underline">Sair</a>
+              </div>
+            ) : null}
             <button
               type="button"
               onClick={() => void refresh()}

@@ -15,6 +15,15 @@ import {
 } from "./project-deploy.ts";
 import { reconcileProjectDns } from "./project-dns.ts";
 import { ensureClusterEndpointRecord } from "./cluster-endpoint.ts";
+import {
+  defaultManagerAllowedEmails,
+  ensureAutomationClient,
+  ensureKeycloakSecurity,
+  ensureManagerOidcClient,
+  type KeycloakAdminConfig,
+} from "./keycloak.ts";
+import type { FetchLike } from "./oidc.ts";
+import type { ManagerOidcEnv } from "./project-deploy.ts";
 
 export type PublicationState =
   | "waiting-dns"
@@ -208,6 +217,10 @@ export interface ConversePublicationsDeps {
   verifyDeployment?: typeof verifyProjectDeployment;
   readWorkloads?: typeof readClusterWorkloads;
   reconcileDns?: typeof reconcileProjectDns;
+  hardenKeycloak?: typeof ensureKeycloakSecurity;
+  ensureManagerClient?: typeof ensureManagerOidcClient;
+  ensureAutomation?: typeof ensureAutomationClient;
+  fetch?: FetchLike;
   /** Quando false, apenas valida e não aplica recursos no cluster. */
   apply?: boolean;
 }
@@ -230,7 +243,51 @@ export async function convergePublications(
   const verifyDeployment = dependencies.verifyDeployment ?? verifyProjectDeployment;
   const readWorkloads = dependencies.readWorkloads ?? readClusterWorkloads;
   const reconcileDns = dependencies.reconcileDns ?? reconcileProjectDns;
+  const hardenKeycloak = dependencies.hardenKeycloak ?? ensureKeycloakSecurity;
+  const ensureManagerClient = dependencies.ensureManagerClient ?? ensureManagerOidcClient;
+  const ensureAutomation = dependencies.ensureAutomation ?? ensureAutomationClient;
+  const fetchImpl = dependencies.fetch ?? fetch;
   const apply = dependencies.apply ?? true;
+  const keycloakBaseUrl = "https://auth.hoda5.com";
+  const keycloakAdminPassword = inventory.getTsigSecret("keycloak-admin:auth");
+  const allowedEmails = (inventory.getSetting("manager-allowed-emails") ?? defaultManagerAllowedEmails.join(","))
+    .split(",")
+    .map((email) => email.trim().toLowerCase())
+    .filter(Boolean);
+  let keycloakConfig: KeycloakAdminConfig | null = null;
+  const automationSecret = inventory.getTsigSecret("keycloak-automation");
+  if (automationSecret) {
+    keycloakConfig = {
+      baseUrl: keycloakBaseUrl,
+      realm: "master",
+      clientId: "knm-automation",
+      clientSecret: automationSecret,
+    };
+  } else if (keycloakAdminPassword) {
+    // Cria a conta de serviço antes de o MFA ser exigido para o usuário humano.
+    try {
+      const automation = await ensureAutomation({
+        baseUrl: keycloakBaseUrl,
+        realm: "master",
+        username: "admin",
+        password: keycloakAdminPassword,
+      }, {}, fetchImpl);
+      inventory.saveTsigSecret("keycloak-automation", automation.clientSecret, now().toISOString());
+      keycloakConfig = {
+        baseUrl: keycloakBaseUrl,
+        realm: "master",
+        clientId: automation.clientId,
+        clientSecret: automation.clientSecret,
+      };
+    } catch {
+      keycloakConfig = {
+        baseUrl: keycloakBaseUrl,
+        realm: "master",
+        username: "admin",
+        password: keycloakAdminPassword,
+      };
+    }
+  }
 
   const publications = readPublications(inventory);
   const controlPlane = resolveControlPlane(inventory);
@@ -383,15 +440,60 @@ export async function convergePublications(
     }
 
     const secrets = ensureDeploySecrets(inventory, target.projectId, now);
-    const context = buildDeployContext(target.projectId, secrets);
+    let oidc: ManagerOidcEnv | null = null;
+    if (target.projectId === "net" && keycloakConfig) {
+      try {
+        const client = await ensureManagerClient(keycloakConfig, {
+          clientId: "net-teintinu-manager",
+          publicUrl: "https://net.teintinu.com",
+        }, fetchImpl);
+        let sessionSecret = inventory.getTsigSecret("session-secret:net");
+        if (!sessionSecret) {
+          sessionSecret = randomSecret();
+          inventory.saveTsigSecret("session-secret:net", sessionSecret, now().toISOString());
+        }
+        oidc = {
+          issuer: client.issuer,
+          clientId: client.clientId,
+          clientSecret: client.clientSecret,
+          publicUrl: "https://net.teintinu.com",
+          allowedEmails,
+          sessionSecret,
+        };
+        inventory.setSetting("manager-oidc", JSON.stringify({
+          issuer: client.issuer,
+          clientId: client.clientId,
+          publicUrl: "https://net.teintinu.com",
+          allowedEmails,
+          configuredAt: now().toISOString(),
+        }));
+      } catch (error) {
+        const recovery = error instanceof Error && "recovery" in error
+          ? String((error as { recovery?: string }).recovery ?? "")
+          : "";
+        results.push(savePublication(inventory, publications, {
+          ...base,
+          state: "failed",
+          detail: `${error instanceof Error ? error.message : "Falha ao preparar o login do gerenciador."} ${recovery}`.trim(),
+          nextAttemptAt: new Date(now().getTime() + retryBackoffMs).toISOString(),
+        }));
+        continue;
+      }
+    }
+    const context = buildDeployContext(target.projectId, secrets, { oidc });
 
-    if (previous?.state === "published" && ingress) {
+    if (previous?.state === "published" && ingress && !keycloakConfig) {
       const verification = await verifyDeployment(controlPlane, context, () => {}, runRemote).catch(() => null);
       if (verification?.certificateReady && verification.httpsStatus && verification.httpsStatus !== "000") {
+        const authCheck = target.projectId === "net" && oidc
+          ? await verifyManagerLogin("https://net.teintinu.com", fetchImpl)
+          : null;
         results.push(savePublication(inventory, publications, {
           ...base,
           state: "published",
-          checks: markChecks(checks, verification),
+          checks: authCheck
+            ? [...markChecks(checks, verification), authCheck]
+            : markChecks(checks, verification),
           certificateReady: true,
           httpsStatus: verification.httpsStatus,
           detail: `${target.hostname} publicado com certificado e HTTPS ${verification.httpsStatus}.`,
@@ -429,6 +531,10 @@ export async function convergePublications(
       await certManager(controlPlane, context, progress, runRemote);
       if (target.projectId === "auth") {
         await keycloakApp(controlPlane, context, progress, runRemote);
+        if (keycloakConfig) {
+          const status = await hardenKeycloak(keycloakConfig, { allowedEmails, now }, fetchImpl).catch(() => null);
+          if (status) inventory.setSetting("keycloak-security", JSON.stringify(status));
+        }
       } else {
         await managerApp(controlPlane, context, progress, runRemote);
       }
@@ -436,13 +542,18 @@ export async function convergePublications(
       // autoritativa antes de conferir certificado e HTTPS.
       await reconcileDns({ inventory, target, runRemote }).catch(() => undefined);
       const verification = await verifyDeployment(controlPlane, context, progress, runRemote);
+      const authCheck = target.projectId === "net" && oidc
+        ? await verifyManagerLogin("https://net.teintinu.com", fetchImpl)
+        : null;
       results.push(savePublication(inventory, publications, {
         ...base,
         steps,
         state: verification.certificateReady && verification.httpsStatus && verification.httpsStatus !== "000"
           ? "published"
           : "waiting-certificate",
-        checks: markChecks(checks, verification),
+        checks: authCheck
+          ? [...markChecks(checks, verification), authCheck]
+          : markChecks(checks, verification),
         certificateReady: verification.certificateReady,
         httpsStatus: verification.httpsStatus,
         detail: verification.certificateReady
@@ -563,6 +674,28 @@ function randomSecret(): string {
   const bytes = new Uint8Array(24);
   crypto.getRandomValues(bytes);
   return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function verifyManagerLogin(publicUrl: string, fetchImpl: FetchLike): Promise<PublicationCheck> {
+  try {
+    const response = await fetchImpl(`${publicUrl}/api/projects`, { redirect: "manual" });
+    const ok = response.status === 401;
+    return {
+      id: "manager-auth",
+      label: "Login obrigatório no gerenciador",
+      ok,
+      detail: ok
+        ? "A API do gerenciador exige sessão do Keycloak (HTTP 401)."
+        : `A API do gerenciador respondeu HTTP ${response.status} sem sessão.`,
+    };
+  } catch {
+    return {
+      id: "manager-auth",
+      label: "Login obrigatório no gerenciador",
+      ok: false,
+      detail: "Não foi possível consultar a API pública do gerenciador.",
+    };
+  }
 }
 
 function markChecks(

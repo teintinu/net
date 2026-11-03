@@ -4,6 +4,7 @@ import { startDnsFirewallScheduler, type DnsFirewallScheduler } from "./src/dns-
 import { startProjectDnsScheduler, type ProjectDnsScheduler } from "./src/project-dns-scheduler.ts";
 import { startDnsServiceScheduler, type DnsServiceScheduler } from "./src/dns-service-runner.ts";
 import { startPublicationScheduler, type PublicationScheduler } from "./src/publication-runner.ts";
+import { detectRuntimeContext } from "./src/runtime-context.ts";
 
 const inventory = createInventory();
 let server: ReturnType<typeof startServer> | undefined;
@@ -14,11 +15,19 @@ let publicationScheduler: PublicationScheduler | undefined;
 
 try {
   server = startServer(inventory);
-  firewallScheduler = startDnsFirewallScheduler(inventory);
-  projectDnsScheduler = startProjectDnsScheduler(inventory);
-  dnsServiceScheduler = startDnsServiceScheduler(inventory);
-  publicationScheduler = startPublicationScheduler(inventory);
-  console.log(`kube-node-manager disponível em http://127.0.0.1:${server.port}`);
+  // Quando o inventário é operado pelo manager publicado no cluster, o app local
+  // fica apenas como console/build e não disputa SSH com o outro scheduler.
+  const runtime = detectRuntimeContext();
+  const schedulersEnabled = runtime.schedulersEnabled;
+  if (schedulersEnabled) {
+    firewallScheduler = startDnsFirewallScheduler(inventory);
+    projectDnsScheduler = startProjectDnsScheduler(inventory);
+    dnsServiceScheduler = startDnsServiceScheduler(inventory);
+    publicationScheduler = startPublicationScheduler(inventory);
+  } else {
+    console.log("Schedulers locais desativados (KUBE_NODE_MANAGER_DISABLE_SCHEDULERS=1).");
+  }
+  console.log(`kube-node-manager (${runtime.kind}) disponível em http://127.0.0.1:${server.port}`);
 } catch (error) {
   firewallScheduler?.stop();
   projectDnsScheduler?.stop();

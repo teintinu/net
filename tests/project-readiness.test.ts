@@ -169,7 +169,9 @@ const publishedPublication = (projectId: "auth" | "net") => ({
   projectId,
   hostname: projectId === "auth" ? "auth.hoda5.com" : "net.teintinu.com",
   state: "published" as const,
-  checks: [],
+  checks: projectId === "net"
+    ? [{ id: "manager-auth", label: "Login obrigatório no gerenciador", ok: true, detail: "API responde 401." }]
+    : [],
   steps: [],
   detail: "publicado",
   certificateReady: true,
@@ -223,6 +225,15 @@ function baseReadinessInputs(): import("../src/project-readiness.ts").ReadinessI
       { role: "ns1", host: ns1.host, ipv4: "203.0.113.11", confirmedAt: now },
       { role: "ns2", host: ns2.host, ipv4: "203.0.113.12", confirmedAt: now },
     ],
+    keycloakSecurity: {
+      realm: "master",
+      registrationAllowed: false,
+      bruteForceProtected: true,
+      passwordPolicy: "length(12)",
+      mfaRequired: true,
+      smtpConfigured: true,
+      checkedAt: now,
+    },
   };
 }
 
@@ -258,7 +269,13 @@ describe("assessProjectReadiness", () => {
       "delegation-ns",
       "dnssec-ds",
       "published",
+      "keycloak-security",
+      "keycloak-smtp",
     ]);
+    expect(requirement(readiness, "keycloak-security").state).toBe("pending");
+    expect(requirement(readiness, "keycloak-smtp").state).toBe("pending");
+    expect(requirement(readiness, "keycloak-security").kind).toBe("auto");
+    expect(requirement(readiness, "keycloak-smtp").kind).toBe("manual");
     expect(readiness.futurePhases).toHaveLength(1);
     expect(readiness.futurePhases[0]!.detail).toContain("VPN WireGuard");
     expect(requirement(readiness, "glue-records").kind).toBe("manual");
@@ -281,7 +298,9 @@ describe("assessProjectReadiness", () => {
       "delegation-ns",
       "dnssec-ds",
       "published",
+      "manager-auth",
     ]);
+    expect(requirement(readiness, "manager-auth").state).toBe("pending");
     expect(requirement(readiness, "nodes-ready").state).toBe("validated");
     expect(requirement(readiness, "authoritative-dns")).toMatchObject({ state: "pending", kind: "auto" });
     expect(requirement(readiness, "dns-replication").state).toBe("blocked");
@@ -307,11 +326,36 @@ describe("assessProjectReadiness", () => {
       "delegation-ns",
       "dnssec-ds",
       "published",
+      "manager-auth",
     ]) {
       expect(requirement(readiness, id).state).toBe("validated");
     }
     expect(requirement(readiness, "dnssec-ds").detail).toContain("chave 12345");
     expect(readiness.ready).toBe(true);
+  });
+
+  test("valida segurança e SMTP do Keycloak com a evidência do realm", () => {
+    const readiness = authReadiness();
+    expect(requirement(readiness, "keycloak-security").state).toBe("validated");
+    expect(requirement(readiness, "keycloak-smtp").state).toBe("validated");
+    expect(readiness.ready).toBe(true);
+  });
+
+  test("mantém a etapa de SMTP aberta quando o realm não tem e-mail configurado", () => {
+    const readiness = authReadiness({
+      keycloakSecurity: {
+        realm: "master",
+        registrationAllowed: false,
+        bruteForceProtected: true,
+        passwordPolicy: "length(12)",
+        mfaRequired: true,
+        smtpConfigured: false,
+        checkedAt: now,
+      },
+    });
+    expect(requirement(readiness, "keycloak-security").state).toBe("validated");
+    expect(requirement(readiness, "keycloak-smtp").state).toBe("pending");
+    expect(requirement(readiness, "keycloak-smtp").resolution).toContain("SMTP");
   });
 
   test("keeps publication pending while the deployment is not confirmed", () => {

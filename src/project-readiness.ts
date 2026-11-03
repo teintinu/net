@@ -12,6 +12,7 @@ import {
 import type { DnsDelegation, DnsServiceCheck, DnsServiceStatus } from "./dns-service.ts";
 import type { ProjectDnsStatus } from "./project-dns.ts";
 import type { DnsHealth, ProjectPublication } from "./publication-runner.ts";
+import type { KeycloakSecurityStatus } from "./keycloak.ts";
 
 /**
  * Uma etapa da preparação. Toda etapa é verificada automaticamente e, quando é
@@ -55,6 +56,7 @@ export interface ReadinessInputs {
   projectDnsStatus?: ProjectDnsStatus | null;
   dnsHealth?: DnsHealth | null;
   publications?: ProjectPublication[];
+  keycloakSecurity?: KeycloakSecurityStatus | null;
 }
 
 export const projectDnsZone: Record<string, ManagedDnsZoneName> = {
@@ -143,6 +145,16 @@ function buildDnsProjectSteps(
     glueFor(managedNameservers[0]!).includes(ns1.systemInfo?.publicIpv4 ?? "") &&
     glueFor(managedNameservers[1]!).includes(ns2.systemInfo?.publicIpv4 ?? ""),
   );
+  const managerAuth = publication?.checks.find((check) => check.id === "manager-auth") ?? null;
+  const keycloak = inputs.keycloakSecurity ?? null;
+  const keycloakSecurityReady = Boolean(
+    keycloak &&
+    !keycloak.registrationAllowed &&
+    keycloak.bruteForceProtected &&
+    keycloak.passwordPolicy &&
+    keycloak.mfaRequired,
+  );
+  const keycloakSmtpReady = Boolean(keycloak?.smtpConfigured);
   const dsReady = Boolean(
     ns1Service?.dsRecords.length &&
     zoneHealth?.publicDs.some((publicRecord) =>
@@ -311,6 +323,59 @@ function buildDnsProjectSteps(
         : publication?.detail ?? "O app instala cert-manager/emissor, aplica o Ingress com TLS, implanta a aplicação e confirma o HTTPS automaticamente.",
       resolution: "Nada a fazer: o app emite o certificado, implanta a aplicação e testa o HTTPS. Se ficar pendente, a etapa de delegação acima ainda precisa ser concluída.",
     },
+    ...(project.id === "net"
+      ? [{
+        id: "manager-auth",
+        title: "Login obrigatório no gerenciador (Keycloak)",
+        state: (managerAuth?.ok ? "validated" : "pending") as PreparationStep["state"],
+        kind: "auto" as const,
+        detail: managerAuth?.detail ?? "O app cria o client OIDC no Keycloak, aplica o login no deployment e confere que a API responde 401 sem sessão.",
+        resolution: "Nada a fazer: o app configura o client OIDC, aplica as variáveis no deployment e verifica o login obrigatório. Se ficar pendente, confirme que o auth.hoda5.com está publicado.",
+      }]
+      : []),
+    ...(project.id === "auth"
+      ? [{
+        id: "keycloak-security",
+        title: "Segurança do Keycloak (cadastro, MFA e brute force)",
+        state: (keycloakSecurityReady ? "validated" : "pending") as PreparationStep["state"],
+        kind: "auto" as const,
+        detail: keycloakSecurityReady && keycloak
+          ? `Cadastro público desativado, proteção contra brute force ativa, política de senha aplicada e MFA exigida na conta autorizada. Nome no autenticador: ${keycloak.displayName ?? "auth.hoda5.com"} (verificado em ${keycloak.checkedAt}).`
+          : keycloak
+            ? "O app está aplicando o endurecimento do realm master; a verificação é repetida automaticamente."
+            : "O app verifica e aplica o endurecimento do Keycloak automaticamente.",
+        resolution: "Nada a fazer: o app desativa o cadastro público, ativa proteção contra brute force, aplica política de senha e exige MFA (TOTP) na conta autorizada. Se ficar pendente, confirme que o auth.hoda5.com está publicado.",
+      }, {
+        id: "keycloak-smtp",
+        title: "SMTP do Keycloak (recuperação de senha)",
+        state: (keycloakSmtpReady ? "validated" : "pending") as PreparationStep["state"],
+        kind: "manual" as const,
+        detail: keycloakSmtpReady
+          ? "SMTP configurado no realm master."
+          : keycloak?.smtpIssues?.length
+            ? `SMTP incompleto: ${keycloak.smtpIssues.join("; ")}.`
+            : "O Keycloak ainda não tem SMTP: recuperação de senha e verificação de e-mail não funcionam.",
+        manualInstructions: [
+          "1. Abra https://auth.hoda5.com, entre no console e vá em Realm settings → Email.",
+          "2. Aba Template: em From use josefernandotolentino@gmail.com e preencha From display name se quiser.",
+          "3. Ainda na aba Template: deixe Reply to, Reply to display name e Envelope from em branco (o Gmail recusa outro remetente).",
+          "4. Aba Connection & Authentication: Host smtp.gmail.com, Port 587 e Encryption com Enable StartTLS marcado (deixe Enable SSL desmarcado).",
+          "5. Ligue a chave Authentication: os campos Username e Password aparecem embaixo. Use o mesmo e-mail no Username.",
+          "6. Em Password use a senha de app do Gmail (16 caracteres, gerada em myaccount.google.com/apppasswords; exige verificação em duas etapas ativa). A senha da conta Google não funciona.",
+          "7. Clique em Save. O app relê a configuração do realm e valida esta etapa automaticamente.",
+        ].join("\n"),
+        manualData: [
+          { label: "Servidor", value: "smtp.gmail.com" },
+          { label: "Porta", value: "587" },
+          { label: "Criptografia", value: "Enable StartTLS (SSL desmarcado)" },
+          { label: "From", value: "josefernandotolentino@gmail.com" },
+          { label: "Username", value: "josefernandotolentino@gmail.com" },
+          { label: "Reply to / Envelope from", value: "deixar em branco" },
+          { label: "Senha de app do Gmail", value: "https://myaccount.google.com/apppasswords" },
+        ],
+        resolution: "Configure o SMTP do Gmail no console do Keycloak com uma senha de app. O app confere o realm e valida a etapa sozinho.",
+      }]
+      : []),
     {
       id: "future-phases",
       title: "Próximas fases (não bloqueiam a preparação)",
@@ -319,10 +384,10 @@ function buildDnsProjectSteps(
       detail: [
         "VPN WireGuard para o endpoint privado k8s.hoda5.com:6443.",
         project.id === "net"
-          ? "Login Keycloak (auth.hoda5.com) e roles dns.hoda5.com:dns-admin / net.teintinu.com:k8s-admin no gerenciador."
-          : "SMTP do Gmail por senha de app, MFA obrigatório e cadastro público desativado.",
+          ? "Roles dns.hoda5.com:dns-admin / net.teintinu.com:k8s-admin no gerenciador."
+          : "",
         "Backup/restauração por projeto e políticas de agendamento de workloads.",
-      ].join(" "),
+      ].filter(Boolean).join(" "),
       resolution: "Não é necessário para publicar; será implementado nas próximas fases.",
     },
   ];

@@ -45,6 +45,15 @@ export class DeployError extends Error {
   }
 }
 
+export interface ManagerOidcEnv {
+  issuer: string;
+  clientId: string;
+  clientSecret: string;
+  publicUrl: string;
+  allowedEmails: string[];
+  sessionSecret: string;
+}
+
 export interface DeployContext {
   projectId: DeployProjectId;
   namespace: string;
@@ -59,10 +68,13 @@ export interface DeployContext {
   keycloakAdminPassword: string;
   postgresPassword: string;
   email: string;
+  oidc?: ManagerOidcEnv | null;
 }
 
 const certManagerVersion = "v1.16.2";
 const clusterIssuerName = "letsencrypt-prod";
+/** Middleware do Traefik que leva todo acesso HTTP para HTTPS (cookie de login é Secure). */
+const httpsRedirectMiddlewareName = "redirect-https";
 const managerImageDefault = process.env.KUBE_NODE_MANAGER_MANAGER_IMAGE?.trim() || "kube-node-manager:runtime";
 const keycloakImageDefault = "quay.io/keycloak/keycloak:26.0.7";
 const postgresImageDefault = "postgres:16-alpine";
@@ -106,18 +118,21 @@ K() { if [ "$(id -u)" -eq 0 ]; then /usr/local/bin/k3s kubectl "$@"; else sudo -
 if ! K -n '${context.namespace}' get ingress '${context.ingressName}' >/dev/null 2>&1; then echo "INGRESS_MISSING"; exit 0; fi
 host="$(K -n '${context.namespace}' get ingress '${context.ingressName}' -o jsonpath='{.spec.rules[0].host}' 2>/dev/null || true)"
 tls="$(K -n '${context.namespace}' get ingress '${context.ingressName}' -o jsonpath='{.spec.tls[0].secretName}' 2>/dev/null || true)"
-printf 'HOST=%s\nTLS=%s\n' "$host" "$tls"`, 60_000);
+redirect="$(K -n '${context.namespace}' get ingress '${context.ingressName}' -o jsonpath='{.metadata.annotations.traefik\\.ingress\\.kubernetes\\.io/router\\.middlewares}' 2>/dev/null || true)"
+printf 'HOST=%s\nTLS=%s\nREDIRECT=%s\n' "$host" "$tls" "$redirect"`, 60_000);
   if (output.includes("INGRESS_MISSING")) {
     return { done: false, detail: `Ingress ${context.ingressName} ainda não existe` };
   }
   const host = output.match(/HOST=(\S+)/)?.[1] ?? "";
   const tls = output.match(/TLS=(\S+)/)?.[1] ?? "";
-  const done = host === context.hostname && tls === context.tlsSecretName;
+  const redirect = output.match(/REDIRECT=(.*)/)?.[1]?.trim() ?? "";
+  const httpsRedirect = redirect.includes(httpsRedirectMiddlewareName);
+  const done = host === context.hostname && tls === context.tlsSecretName && httpsRedirect;
   return {
     done,
     detail: done
-      ? `Ingress ${context.namespace}/${context.ingressName} com host ${host} e TLS ${tls}`
-      : `Ingress ${context.namespace}/${context.ingressName} diverge (host ${host || "ausente"}, TLS ${tls || "ausente"})`,
+      ? `Ingress ${context.namespace}/${context.ingressName} com host ${host}, TLS ${tls} e redirecionamento HTTPS`
+      : `Ingress ${context.namespace}/${context.ingressName} diverge (host ${host || "ausente"}, TLS ${tls || "ausente"}, HTTPS ${httpsRedirect ? "redirecionando" : "sem redirecionamento"})`,
   };
 }
 
@@ -151,7 +166,7 @@ printf 'READY=%s\nISSUER=%s\n' "$ready" "$issuer"`, 60_000);
 export function buildDeployContext(
   projectId: DeployProjectId,
   secrets: { adminPassword: string; postgresPassword: string },
-  options: { acmeEmail?: string; managerImage?: string } = {},
+  options: { acmeEmail?: string; managerImage?: string; oidc?: ManagerOidcEnv | null } = {},
 ): DeployContext {
   const isAuth = projectId === "auth";
   return {
@@ -168,6 +183,7 @@ export function buildDeployContext(
     keycloakAdminPassword: secrets.adminPassword,
     postgresPassword: secrets.postgresPassword,
     email: options.acmeEmail ?? "josefernandotolentino@gmail.com",
+    oidc: options.oidc ?? null,
   };
 }
 
@@ -268,6 +284,16 @@ kind: Namespace
 metadata:
   name: ${context.namespace}
 ---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: ${httpsRedirectMiddlewareName}
+  namespace: ${context.namespace}
+spec:
+  redirectScheme:
+    scheme: https
+    permanent: true
+---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -275,6 +301,7 @@ metadata:
   namespace: ${context.namespace}
   annotations:
     cert-manager.io/cluster-issuer: ${clusterIssuerName}
+    traefik.ingress.kubernetes.io/router.middlewares: ${context.namespace}-${httpsRedirectMiddlewareName}@kubernetescrd
 spec:
   ingressClassName: traefik
   tls:
@@ -537,7 +564,10 @@ if /usr/local/bin/k3s ctr images ls -q 2>/dev/null | grep -q '${trimImageReferen
   echo "IMAGE_PRESENT"
 else
   echo "IMAGE_MISSING"
-fi`, 60_000);
+fi
+oidc="$(K -n ${context.namespace} get deployment manager -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="KUBE_NODE_MANAGER_OIDC_CLIENT_ID")].value}' 2>/dev/null || true)"
+printf 'OIDC_CLIENT=%s\\n' "\${oidc:-none}"
+`, 60_000);
   if (!imageCheck.includes("IMAGE_PRESENT")) {
     throw new DeployError(
       "MANAGER_IMAGE_MISSING",
@@ -550,15 +580,52 @@ fi`, 60_000);
   await ensureNamespaceAndIngress(node, context, "manager", 17777, onProgress, runRemote);
   const verifyManager = () => verifyKubernetesReady(node, context.namespace, "manager", runRemote);
   const before = await verifyManager();
-  if (before.done) {
+  const oidcApplied = Boolean(
+    context.oidc && imageCheck.includes(`OIDC_CLIENT=${context.oidc.clientId}`),
+  );
+  if (before.done && (!context.oidc || oidcApplied)) {
     report(onProgress, "manager", "skipped", `Já estava validado: ${before.detail}.`);
     return;
   }
   report(onProgress, "manager", "running", before.detail);
+  const oidcSecret = context.oidc
+    ? `apiVersion: v1
+kind: Secret
+metadata:
+  name: manager-oidc
+  namespace: ${context.namespace}
+type: Opaque
+stringData:
+  clientSecret: ${yamlScalar(context.oidc.clientSecret)}
+  sessionSecret: ${yamlScalar(context.oidc.sessionSecret)}
+---
+`
+    : "";
+  const oidcEnv = context.oidc
+    ? `            - name: KUBE_NODE_MANAGER_OIDC_ISSUER
+              value: ${yamlScalar(context.oidc.issuer)}
+            - name: KUBE_NODE_MANAGER_OIDC_CLIENT_ID
+              value: ${yamlScalar(context.oidc.clientId)}
+            - name: KUBE_NODE_MANAGER_OIDC_PUBLIC_URL
+              value: ${yamlScalar(context.oidc.publicUrl)}
+            - name: KUBE_NODE_MANAGER_OIDC_ALLOWED_EMAILS
+              value: ${yamlScalar(context.oidc.allowedEmails.join(","))}
+            - name: KUBE_NODE_MANAGER_OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: manager-oidc
+                  key: clientSecret
+            - name: KUBE_NODE_MANAGER_OIDC_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: manager-oidc
+                  key: sessionSecret
+`
+    : "";
   const script = `set -eu
 K() { if [ "$(id -u)" -eq 0 ]; then /usr/local/bin/k3s kubectl "$@"; else sudo -n /usr/local/bin/k3s kubectl "$@"; fi; }
 cat <<YAML | K apply -f - >/dev/null
-apiVersion: v1
+${oidcSecret}apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: manager-data
@@ -614,7 +681,9 @@ spec:
               value: /data/ssh/known_hosts
             - name: KUBE_NODE_MANAGER_ALLOWED_HOSTS
               value: "${context.hostname}"
-          ports:
+            - name: KUBE_NODE_MANAGER_RUNTIME
+              value: "kubernetes"
+${oidcEnv}          ports:
             - containerPort: 17777
           readinessProbe:
             httpGet:

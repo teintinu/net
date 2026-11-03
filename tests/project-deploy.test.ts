@@ -74,12 +74,12 @@ function deployAwareRunner(
     }
     if (script.includes("INGRESS_MISSING")) {
       if (options.ingress === "ready") {
-        return `HOST=${deployContext.hostname}\nTLS=${deployContext.tlsSecretName}`;
+        return `HOST=${deployContext.hostname}\nTLS=${deployContext.tlsSecretName}\nREDIRECT=${deployContext.namespace}-redirect-https@kubernetescrd`;
       }
       ingressChecks += 1;
       return ingressChecks === 1
         ? "INGRESS_MISSING"
-        : `HOST=${deployContext.hostname}\nTLS=${deployContext.tlsSecretName}`;
+        : `HOST=${deployContext.hostname}\nTLS=${deployContext.tlsSecretName}\nREDIRECT=${deployContext.namespace}-redirect-https@kubernetescrd`;
     }
     if (script.includes("NAMESPACE_MISSING")) {
       if (options.workload === "ready") return "READY=1\nDESIRED=1";
@@ -140,6 +140,10 @@ describe("keycloak", () => {
     expect(ingressScript).toContain("kind: Ingress");
     expect(ingressScript).toContain("cert-manager.io/cluster-issuer");
     expect(ingressScript).toContain("auth.hoda5.com");
+    expect(ingressScript).toContain("kind: Middleware");
+    expect(ingressScript).toContain("redirectScheme");
+    expect(ingressScript).toContain("traefik.ingress.kubernetes.io/router.middlewares");
+    expect(ingressScript).toContain("auth-redirect-https@kubernetescrd");
     expect(ingressScript).toContain("auth-hoda5-tls");
 
     const workloadScript = scripts.find((script) => script.includes("kind: StatefulSet"))!;
@@ -179,6 +183,7 @@ describe("manager deployment", () => {
     expect(deployScript).toContain("kube-node-manager:runtime");
     expect(deployScript).toContain("PersistentVolumeClaim");
     expect(deployScript).toContain("XDG_STATE_HOME");
+    expect(deployScript).toContain("KUBE_NODE_MANAGER_RUNTIME");
     const ingressScript = scripts.find((script) => script.includes("kind: Ingress"))!;
     expect(ingressScript).toContain("net.teintinu.com");
     expect(ingressScript).toContain("net-teintinu-tls");

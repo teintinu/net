@@ -330,7 +330,9 @@ if /usr/local/bin/k3s ctr images ls -q 2>/dev/null | grep -q '${lookup}'; then e
   const restart = await runRemote(node, `set -eu
 K() { if [ "$(id -u)" -eq 0 ]; then /usr/local/bin/k3s kubectl "$@"; else sudo -n /usr/local/bin/k3s kubectl "$@"; fi; }
 if K -n ${managerNamespace} get deployment ${managerDeployment} >/dev/null 2>&1; then
-  K -n ${managerNamespace} set image deployment/${managerDeployment} app='${config.image}' >/dev/null 2>&1 || K -n ${managerNamespace} rollout restart deployment/${managerDeployment} >/dev/null 2>&1 || true
+  K -n ${managerNamespace} set image deployment/${managerDeployment} app='${config.image}' >/dev/null 2>&1 || true
+  # A tag pode ser a mesma: o restart é obrigatório para o pod pegar a imagem recém-importada.
+  K -n ${managerNamespace} rollout restart deployment/${managerDeployment} >/dev/null 2>&1 || true
   K -n ${managerNamespace} rollout status deployment/${managerDeployment} --timeout=300s >/dev/null 2>&1 || true
   ready="$(K -n ${managerNamespace} get deployment ${managerDeployment} -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
   printf 'MANAGER_RESTARTED=%s\\n' "\${ready:-0}"

@@ -16,6 +16,8 @@ services:
       KUBE_NODE_MANAGER_BUILD_CONTEXT: /workspace
       KUBE_NODE_MANAGER_DOCKER_SOCKET: /var/run/docker.sock
       KUBE_NODE_MANAGER_MANAGER_IMAGE: kube-node-manager:runtime
+      # 1 = app local apenas para build/console; o manager publicado opera o inventário.
+      KUBE_NODE_MANAGER_DISABLE_SCHEDULERS: ${KUBE_NODE_MANAGER_DISABLE_SCHEDULERS:-0}
     volumes:
       - kube-node-manager-data:/data
       - .:/workspace:ro

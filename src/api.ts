@@ -12,6 +12,10 @@ import {
 import { explainSshFailure } from "./errors.ts";
 import { clusterApiEndpoint } from "./cluster.ts";
 import {
+  defaultManagerAllowedEmails,
+  ensureManagerOidcClient,
+} from "./keycloak.ts";
+import {
   ManagerImageError,
   buildManagerImage,
   managerImageCapability,
@@ -280,8 +284,29 @@ export function createApiHandler(
       projectDnsStatus: inventory.getProjectDnsStatus("net"),
       dnsHealth: readDnsHealth(inventory),
       publications: readProjectPublications(inventory),
+      keycloakSecurity: readKeycloakSecurity(inventory),
       lastBackupAt: inventory.getSetting("last-backup-at"),
     });
+  }
+
+  function readKeycloakSecurity(inventory: Inventory): {
+    realm: string;
+    displayName?: string;
+    smtpIssues?: string[];
+    registrationAllowed: boolean;
+    bruteForceProtected: boolean;
+    passwordPolicy: string | null;
+    mfaRequired: boolean;
+    smtpConfigured: boolean;
+    checkedAt: string;
+  } | null {
+    const raw = inventory.getSetting("keycloak-security");
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as ReturnType<typeof readKeycloakSecurity>;
+    } catch {
+      return null;
+    }
   }
 
   async function ensureManagedZones(): Promise<{ created: boolean; message: string }> {
@@ -848,9 +873,62 @@ export function createApiHandler(
         const managerImage = typeof body.managerImage === "string" && body.managerImage.trim() !== ""
           ? body.managerImage.trim()
           : process.env.KUBE_NODE_MANAGER_MANAGER_IMAGE?.trim() || "kube-node-manager:runtime";
+        let oidc: import("./project-deploy.ts").ManagerOidcEnv | null = null;
+        if (projectId === "net") {
+          const keycloakPassword = inventory.getTsigSecret("keycloak-admin:auth");
+          const automationSecret = inventory.getTsigSecret("keycloak-automation");
+          const keycloakConfig = automationSecret
+            ? {
+              baseUrl: "https://auth.hoda5.com",
+              realm: "master",
+              clientId: "knm-automation",
+              clientSecret: automationSecret,
+            }
+            : keycloakPassword
+              ? {
+                baseUrl: "https://auth.hoda5.com",
+                realm: "master",
+                username: "admin",
+                password: keycloakPassword,
+              }
+              : null;
+          if (keycloakConfig) {
+            try {
+              const client = await ensureManagerOidcClient(keycloakConfig, {
+                clientId: "net-teintinu-manager",
+                publicUrl: "https://net.teintinu.com",
+              });
+              let sessionSecret = inventory.getTsigSecret("session-secret:net");
+              if (!sessionSecret) {
+                sessionSecret = randomUUID().replaceAll("-", "") + randomUUID().replaceAll("-", "");
+                inventory.saveTsigSecret("session-secret:net", sessionSecret, new Date().toISOString());
+              }
+              const allowedEmails = (inventory.getSetting("manager-allowed-emails") ?? defaultManagerAllowedEmails.join(","))
+                .split(",")
+                .map((email) => email.trim().toLowerCase())
+                .filter(Boolean);
+              oidc = {
+                issuer: client.issuer,
+                clientId: client.clientId,
+                clientSecret: client.clientSecret,
+                publicUrl: "https://net.teintinu.com",
+                allowedEmails,
+                sessionSecret,
+              };
+            } catch (error) {
+              return json({
+                error: error instanceof Error ? error.message : "Não foi possível preparar o login do gerenciador.",
+                recovery: error instanceof Error && "recovery" in error
+                  ? String((error as { recovery?: string }).recovery ?? "")
+                  : "Confirme que o auth.hoda5.com está publicado e tente novamente.",
+              }, 502);
+            }
+          }
+        }
         const context = buildDeployContext(projectId, { adminPassword, postgresPassword }, {
           acmeEmail,
           managerImage,
+          oidc,
         });
         const operation: DeployOperationView = {
           projectId,

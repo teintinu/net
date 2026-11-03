@@ -126,6 +126,27 @@ O app valida e publica os projetos sem intervenção manual: a cada 2 minutos, a
 
 Os registros A de `net.teintinu.com` e `auth.hoda5.com` são criados/atualizados pelo app a partir do Ingress do projeto (nunca é preciso criar o registro à mão).
 
+### Autenticação e segurança
+
+- **Gerenciador publicado (`net.teintinu.com`)**: o app cria o client OIDC `net-teintinu-manager` no Keycloak, aplica as variáveis no deployment e exige login. A API responde `401` sem sessão e as páginas redirecionam para o Keycloak. Só o e-mail autorizado (`josefernandotolentino@gmail.com` por padrão, configurável em `manager-allowed-emails`) entra. O app publicado usa a mesma sessão para o painel e para a API.
+- **Automação do Keycloak**: para não depender do MFA do usuário humano, o app cria a conta de serviço `knm-automation` (client credentials) com as roles `manage-realm`, `manage-clients`, `manage-users` e `view-users`. O segredo fica no inventário local.
+- **Endurecimento do realm master**: cadastro público desativado, proteção contra brute force, política de senha (12+ com maiúscula, minúscula, dígito e símbolo) e MFA (TOTP) exigida para a conta autorizada. O app aplica e verifica sozinho na publicação do projeto `auth`. O nome exibido no aplicativo autenticador segue o endereço público do Keycloak (`auth.hoda5.com`) e pode ser trocado com `KUBE_NODE_MANAGER_KEYCLOAK_DISPLAY_NAME`.
+- **SMTP**: a recuperação de senha depende de SMTP. O wizard mostra a etapa manual com os valores do Gmail (host `smtp.gmail.com`, porta `587`, Enable StartTLS, `From` = `Username` = e-mail, `Reply to`/`Envelope from` em branco) e uma senha de app; o app lê a configuração do realm e valida automaticamente.
+- **Respostas HTTP**: todos os responses levam `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy` e, em HTTPS, `Strict-Transport-Security`. O app local em `127.0.0.1` continua sem login (autenticação só é ativada quando as variáveis OIDC estão definidas no deployment).
+
+### Operação com o manager publicado
+
+Depois de migrar o inventário para o `net.teintinu.com` (banco SQLite + identidade SSH no PVC `manager-data`), o manager publicado passa a executar os schedulers (DNS, BIND9, firewall, publicação). O app local fica como console e console de build:
+
+```bash
+# .env do app local
+KUBE_NODE_MANAGER_DISABLE_SCHEDULERS=1
+```
+
+Com esse valor o app local não inicia schedulers periódicos, mas o wizard continua validando sob demanda ao abrir **Preparar projeto** (e o build da imagem do manager continua funcionando). Não rode os dois com schedulers ativos ao mesmo tempo para evitar duas convergências concorrentes.
+
+Primeiro acesso ao `net.teintinu.com`: use o e-mail `josefernandotolentino@gmail.com` (conta `admin` do Keycloak) e a senha mostrada em **Acesso ao Keycloak** no app local. O Keycloak vai exigir a configuração de TOTP (aplicativo autenticador) no primeiro login por causa do MFA obrigatório. O SMTP para recuperação de senha é a etapa manual `keycloak-smtp` do wizard do `auth`.
+
 Estados exibidos no wizard: `Aguardando o registrador`, `Aguardando DNS`, `Implantando`, `Aguardando certificado`, `Publicado` e `Nova tentativa automática`. Nada precisa ser clicado; falhas entram em nova tentativa (2 min, com backoff de 5 min após 2 falhas) e cada rodada tem limite de 20 minutos para nunca bloquear a próxima.
 
 O único passo externo que o app **não** consegue fazer sozinho é alterar a delegação NS e publicar o DS no registrador (Name.com). Enquanto isso não é feito, o projeto correspondente fica em `Aguardando o registrador` com o motivo exato.
