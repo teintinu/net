@@ -220,10 +220,13 @@ export async function restoreEncryptedBackup(
   return restored;
 }
 
+/** Criptografa qualquer conteúdo com o mesmo esquema do backup (AES-256-GCM + scrypt). */
+export async function encryptBackupPayload(payload: unknown, password: string): Promise<Uint8Array> {
+  assertBackupPassword(password);
+  return encryptSerialized(JSON.stringify(payload), password);
+}
+
 async function encryptPayload(payload: BackupPayload, password: string): Promise<Uint8Array> {
-  const salt = randomBytes(saltLength);
-  const iv = randomBytes(ivLength);
-  const key = await deriveKey(password, salt);
   const serialized = JSON.stringify({
     manifest: payload.manifest,
     files: Object.fromEntries(
@@ -233,6 +236,13 @@ async function encryptPayload(payload: BackupPayload, password: string): Promise
       ]),
     ),
   });
+  return encryptSerialized(serialized, password);
+}
+
+async function encryptSerialized(serialized: string, password: string): Promise<Uint8Array> {
+  const salt = randomBytes(saltLength);
+  const iv = randomBytes(ivLength);
+  const key = await deriveKey(password, salt);
   const cipher = createCipheriv("aes-256-gcm", key, iv);
   const ciphertext = Buffer.concat([cipher.update(serialized, "utf8"), cipher.final()]);
   return new Uint8Array(Buffer.concat([magic, salt, iv, cipher.getAuthTag(), ciphertext]));

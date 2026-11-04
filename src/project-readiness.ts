@@ -233,7 +233,7 @@ function buildDnsProjectSteps(
         detail: recordReady
           ? `net.teintinu.com aponta para ${(inputs.projectDnsStatus?.publishedAddresses ?? []).join(", ") || "o Ingress do projeto"}.`
           : "O app publica o registro a partir do endereço anunciado pelo Ingress do projeto, com serial novo e rollback se falhar.",
-        resolution: "Nada a fazer: o app publica o registro assim que o Ingress do projeto existir. Se o projeto ainda não foi implantado, esta etapa conclui junto com a publicação.",
+        resolution: "Clique em Preparar projeto: o app cria o registro assim que o Ingress existir e verifica o resultado na hora.",
       }]
       : []),
     ...(project.id === "auth"
@@ -407,8 +407,8 @@ function buildGenericSteps(
       kind: "auto",
       detail: published
         ? `${project.hostname} responde HTTPS ${publication!.httpsStatus}.`
-        : "O app publica o projeto automaticamente quando os pré-requisitos de DNS estiverem prontos.",
-      resolution: "Nada a fazer: o app publica assim que o DNS do projeto estiver válido. Se ficar pendente, conclua as etapas anteriores.",
+        : "A publicação acontece quando você clica em Preparar projeto, depois dos pré-requisitos de DNS.",
+      resolution: "Clique em Preparar projeto: o app publica e verifica na hora. Nada é publicado sozinho, nem por merge na branch.",
     },
   ];
 }

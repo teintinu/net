@@ -123,6 +123,65 @@ describe("createApiHandler", () => {
     });
   });
 
+  test("adiciona, altera e remove projeto gerando backup", async () => {
+    const inventory = makeInventory();
+    const handler = makeHandler(inventory);
+    const payload = {
+      id: "condominio",
+      hostname: "condominio.hoda5.com",
+      name: "Condomínio",
+      description: "Site da ecovila",
+      repoUrl: "https://github.com/teintinu/condominio",
+      branch: "production",
+      manifestPath: "deploy/kubernetes.yaml",
+      authMode: "none",
+      port: 8080,
+      healthPath: "/",
+    };
+    const send = (method: string, path: string, body: unknown) =>
+      handler(new Request(`http://localhost${path}`, {
+        method,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }));
+
+    const created = await send("POST", "/api/projects", payload);
+    expect(created.status).toBe(201);
+    expect(await created.json()).toMatchObject({
+      project: { id: "condominio", kind: "application", status: "not-prepared", zone: "hoda5.com" },
+    });
+
+    const duplicate = await send("POST", "/api/projects", payload);
+    expect(duplicate.status).toBe(409);
+
+    const updated = await send("PUT", "/api/projects/condominio", { ...payload, port: 3000, authMode: "optional" });
+    expect(updated.status).toBe(200);
+    expect(await updated.json()).toMatchObject({ project: { port: 3000, authMode: "optional" } });
+
+    const protectedProject = await send("DELETE", "/api/projects/net", {
+      confirmation: "net",
+      backupPassword: "senha-bem-longa",
+    });
+    expect(protectedProject.status).toBe(409);
+
+    const wrongConfirmation = await send("DELETE", "/api/projects/condominio", {
+      confirmation: "errado",
+      backupPassword: "senha-bem-longa",
+    });
+    expect(wrongConfirmation.status).toBe(400);
+
+    const removed = await send("DELETE", "/api/projects/condominio", {
+      confirmation: "condominio",
+      backupPassword: "senha-bem-longa",
+    });
+    expect(removed.status).toBe(200);
+    expect(await removed.json()).toMatchObject({
+      removed: true,
+      backup: { filename: expect.stringContaining("condominio") },
+    });
+    expect(inventory.getProject("condominio")).toBeNull();
+  });
+
   test("returns not found for an unknown project readiness request", async () => {
     const handler = makeHandler(makeInventory());
     const response = await handler(

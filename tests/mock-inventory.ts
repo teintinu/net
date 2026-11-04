@@ -1,6 +1,6 @@
 import type { Inventory } from "../src/inventory.ts";
 import type { ManagedNode, NodeSystemInfo } from "../src/node.ts";
-import { initialProjects } from "../src/projects.ts";
+import { initialProjects, type ManagedProject } from "../src/projects.ts";
 import { parseDnsZone, type DnsZoneFile, type ManagedDnsZoneName } from "../src/dns-zones.ts";
 import type { DnsDelegation, DnsServiceCheck, DnsServiceStatus } from "../src/dns-service.ts";
 import type { ProjectDnsHistoryEntry, ProjectDnsPolicy, ProjectDnsStatus } from "../src/project-dns.ts";
@@ -8,6 +8,8 @@ import type { ProjectDnsHistoryEntry, ProjectDnsPolicy, ProjectDnsStatus } from 
 export interface MockInventory extends Inventory {
   /** Acesso direto ao mapa de nós para preparar cenários de teste. */
   nodes: Map<string, ManagedNode>;
+  /** Projetos do catálogo em memória. */
+  projects: Map<string, ManagedProject>;
 }
 
 function emptySystemInfo(): NodeSystemInfo {
@@ -27,6 +29,14 @@ function emptySystemInfo(): NodeSystemInfo {
 
 export function createMockInventory(): MockInventory {
   const nodes = new Map<string, ManagedNode>();
+  const projects = new Map<string, ManagedProject>(
+    initialProjects.map((project) => [project.id, {
+      ...project,
+      status: "not-prepared",
+      createdAt: "created",
+      updatedAt: "updated",
+    }]),
+  );
   const dnsFirewallChecks = new Map<string, ReturnType<Inventory["listDnsFirewallChecks"]>[number]>();
   const glueConfirmations = new Map<"ns1" | "ns2", ReturnType<Inventory["listNameserverGlueConfirmations"]>[number]>();
   const dnsZoneFiles = new Map<ManagedDnsZoneName, DnsZoneFile>();
@@ -41,6 +51,7 @@ export function createMockInventory(): MockInventory {
 
   const inventory: MockInventory = {
     nodes,
+    projects,
     addNode(input) {
       const now = new Date().toISOString();
       const node: ManagedNode = {
@@ -138,12 +149,18 @@ export function createMockInventory(): MockInventory {
       return nodes.get(name)!;
     },
     listProjects() {
-      return initialProjects.map((project) => ({
-        ...project,
-        status: "not-prepared" as const,
-        createdAt: "created",
-        updatedAt: "updated",
-      }));
+      return [...projects.values()].map((project) => ({ ...project }));
+    },
+    getProject(id) {
+      const project = projects.get(id);
+      return project ? { ...project } : null;
+    },
+    saveProject(project) {
+      projects.set(project.id, { ...project });
+      return project;
+    },
+    removeProject(id) {
+      projects.delete(id);
     },
     saveDnsFirewallCheck(check) {
       dnsFirewallChecks.set(`${check.sourceHost}->${check.targetHost}`, check);

@@ -73,6 +73,9 @@ export interface Inventory {
   listDnsDelegations(): DnsDelegation[];
   getDnsDelegation(zone: ManagedDnsZoneName): DnsDelegation | null;
   listProjects(): ManagedProject[];
+  getProject(id: string): ManagedProject | null;
+  saveProject(project: ManagedProject): ManagedProject;
+  removeProject(id: string): void;
   close(): void;
 }
 
@@ -110,6 +113,13 @@ interface ProjectRow {
   kind: ManagedProject["kind"];
   description: string;
   status: ProjectStatus;
+  repo_url: string;
+  branch: string;
+  manifest_path: string;
+  auth_mode: ManagedProject["authMode"];
+  port: number;
+  health_path: string;
+  zone: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -184,6 +194,16 @@ export function createInventory(
       updated_at TEXT NOT NULL
     )
   `);
+  ensureColumns(database, "projects", [
+    ["repo_url", "TEXT NOT NULL DEFAULT ''"],
+    ["branch", "TEXT NOT NULL DEFAULT 'production'"],
+    ["manifest_path", "TEXT NOT NULL DEFAULT ''"],
+    ["auth_mode", "TEXT NOT NULL DEFAULT 'none'"],
+    ["port", "INTEGER NOT NULL DEFAULT 80"],
+    ["health_path", "TEXT NOT NULL DEFAULT '/'"],
+    ["zone", "TEXT"],
+  ]);
+  migrateProjectsTable(database);
   database.exec(`
     CREATE TABLE IF NOT EXISTS dns_firewall_checks (
       source_host TEXT NOT NULL,
@@ -298,8 +318,10 @@ export function createInventory(
   database.prepare("DELETE FROM projects WHERE id = ?").run("dns");
   const insertProject = database.prepare(`
     INSERT OR IGNORE INTO projects
-      (id, hostname, name, kind, description, status, created_at, updated_at)
-    VALUES ($id, $hostname, $name, $kind, $description, 'not-prepared', $now, $now)
+      (id, hostname, name, kind, description, status, repo_url, branch, manifest_path,
+       auth_mode, port, health_path, zone, created_at, updated_at)
+    VALUES ($id, $hostname, $name, $kind, $description, 'not-prepared', $repoUrl, $branch,
+       $manifestPath, $authMode, $port, $healthPath, $zone, $now, $now)
   `);
   const now = new Date().toISOString();
   for (const project of initialProjects) {
@@ -309,23 +331,69 @@ export function createInventory(
       $name: project.name,
       $kind: project.kind,
       $description: project.description,
+      $repoUrl: project.repoUrl,
+      $branch: project.branch,
+      $manifestPath: project.manifestPath,
+      $authMode: project.authMode,
+      $port: project.port,
+      $healthPath: project.healthPath,
+      $zone: project.zone,
       $now: now,
     });
   }
+  // Projetos do sistema são geridos pelo app: metadados sempre voltam ao padrão.
   const updateProjectMetadata = database.prepare(`
-    UPDATE projects SET name = $name, description = $description WHERE id = $id
+    UPDATE projects SET
+      name = $name, description = $description, repo_url = $repoUrl, branch = $branch,
+      manifest_path = $manifestPath, auth_mode = $authMode, port = $port,
+      health_path = $healthPath, zone = $zone
+    WHERE id = $id
   `);
   for (const project of initialProjects) {
     updateProjectMetadata.run({
       $id: project.id,
       $name: project.name,
       $description: project.description,
+      $repoUrl: project.repoUrl,
+      $branch: project.branch,
+      $manifestPath: project.manifestPath,
+      $authMode: project.authMode,
+      $port: project.port,
+      $healthPath: project.healthPath,
+      $zone: project.zone,
+      $now: now,
     });
   }
   const selectProjects = database.query<ProjectRow, []>(`
-    SELECT id, hostname, name, kind, description, status, created_at, updated_at
+    SELECT id, hostname, name, kind, description, status, repo_url, branch, manifest_path,
+      auth_mode, port, health_path, zone, created_at, updated_at
     FROM projects ORDER BY id
   `);
+  const selectProject = database.query<ProjectRow, [string]>(`
+    SELECT id, hostname, name, kind, description, status, repo_url, branch, manifest_path,
+      auth_mode, port, health_path, zone, created_at, updated_at
+    FROM projects WHERE id = ?
+  `);
+  const saveProjectStatement = database.prepare(`
+    INSERT INTO projects
+      (id, hostname, name, kind, description, status, repo_url, branch, manifest_path,
+       auth_mode, port, health_path, zone, created_at, updated_at)
+    VALUES ($id, $hostname, $name, $kind, $description, $status, $repoUrl, $branch,
+      $manifestPath, $authMode, $port, $healthPath, $zone, $createdAt, $updatedAt)
+    ON CONFLICT(id) DO UPDATE SET
+      hostname = excluded.hostname,
+      name = excluded.name,
+      description = excluded.description,
+      repo_url = excluded.repo_url,
+      branch = excluded.branch,
+      manifest_path = excluded.manifest_path,
+      auth_mode = excluded.auth_mode,
+      port = excluded.port,
+      health_path = excluded.health_path,
+      zone = excluded.zone,
+      updated_at = excluded.updated_at
+  `);
+  const removeProjectStatement = database.prepare("DELETE FROM projects WHERE id = ?");
   const saveDnsFirewallCheck = database.prepare(`
     INSERT INTO dns_firewall_checks
       (source_host, target_host, target_address, udp53, tcp53, checked_at)
@@ -1111,6 +1179,33 @@ export function createInventory(
     listProjects() {
       return selectProjects.all().map(mapProjectRow);
     },
+    getProject(id) {
+      const row = selectProject.get(id);
+      return row ? mapProjectRow(row) : null;
+    },
+    saveProject(project) {
+      saveProjectStatement.run({
+        $id: project.id,
+        $hostname: project.hostname,
+        $name: project.name,
+        $kind: project.kind,
+        $description: project.description,
+        $status: project.status,
+        $repoUrl: project.repoUrl,
+        $branch: project.branch,
+        $manifestPath: project.manifestPath,
+        $authMode: project.authMode,
+        $port: project.port,
+        $healthPath: project.healthPath,
+        $zone: project.zone,
+        $createdAt: project.createdAt,
+        $updatedAt: project.updatedAt,
+      });
+      return project;
+    },
+    removeProject(id) {
+      removeProjectStatement.run(id);
+    },
     close() {
       database.close();
     },
@@ -1189,6 +1284,13 @@ function mapProjectRow(row: ProjectRow): ManagedProject {
     kind: row.kind,
     description: row.description,
     status: row.status,
+    repoUrl: row.repo_url,
+    branch: row.branch,
+    manifestPath: row.manifest_path,
+    authMode: row.auth_mode,
+    port: row.port,
+    healthPath: row.health_path,
+    zone: row.zone,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -1296,6 +1398,49 @@ function parseJsonObject<T>(value: string | null, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+/**
+ * Libera o tipo "application" no catálogo (o CHECK antigo só aceitava os dois
+ * projetos do sistema) e garante os campos do GitOps. Roda uma vez por banco.
+ */
+function migrateProjectsTable(database: Database): void {
+  const definition = database
+    .query<{ sql: string | null }, []>(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'projects'",
+    )
+    .get()?.sql ?? "";
+  if (definition.includes("'application'")) return;
+  database.exec(`
+    CREATE TABLE projects_migrated (
+      id TEXT PRIMARY KEY,
+      hostname TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('identity', 'cluster-manager', 'application')),
+      description TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('not-prepared', 'preparing', 'ready', 'failed')),
+      repo_url TEXT NOT NULL DEFAULT '',
+      branch TEXT NOT NULL DEFAULT 'production',
+      manifest_path TEXT NOT NULL DEFAULT '',
+      auth_mode TEXT NOT NULL DEFAULT 'none' CHECK (auth_mode IN ('none', 'optional', 'required')),
+      port INTEGER NOT NULL DEFAULT 80,
+      health_path TEXT NOT NULL DEFAULT '/',
+      zone TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    INSERT INTO projects_migrated (
+      id, hostname, name, kind, description, status, repo_url, branch, manifest_path,
+      auth_mode, port, health_path, zone, created_at, updated_at
+    )
+    SELECT id, hostname, name, kind, description, status,
+      COALESCE(repo_url, ''), COALESCE(NULLIF(branch, ''), 'production'), COALESCE(manifest_path, ''),
+      COALESCE(NULLIF(auth_mode, ''), 'none'), COALESCE(port, 80), COALESCE(NULLIF(health_path, ''), '/'),
+      zone, created_at, updated_at
+    FROM projects;
+    DROP TABLE projects;
+    ALTER TABLE projects_migrated RENAME TO projects;
+  `);
 }
 
 function ensureColumns(database: Database, table: string, additions: Array<[string, string]>): void {

@@ -223,6 +223,8 @@ export interface ConversePublicationsDeps {
   fetch?: FetchLike;
   /** Quando false, apenas valida e não aplica recursos no cluster. */
   apply?: boolean;
+  /** Limita a convergência a um projeto (usado pelo "Preparar projeto"). */
+  onlyProjectId?: DeployProjectId;
 }
 
 /**
@@ -292,7 +294,14 @@ export async function convergePublications(
   const publications = readPublications(inventory);
   const controlPlane = resolveControlPlane(inventory);
   if (!controlPlane) {
-    return setAll(inventory, publications, "failed", "Nenhum nó com o serviço k3s ativo foi encontrado; o app não consegue ler o cluster.", now);
+    return setAll(
+      inventory,
+      publications,
+      "failed",
+      "Nenhum nó com o serviço k3s ativo foi encontrado; o app não consegue ler o cluster.",
+      now,
+      dependencies.onlyProjectId,
+    );
   }
 
   await ensureBaseZones(inventory).catch(() => ({ created: false, message: "" }));
@@ -326,10 +335,13 @@ export async function convergePublications(
     workloads = null;
   }
 
-  const targets: Array<{ projectId: DeployProjectId; hostname: string; zone: ManagedDnsZoneName }> = [
+  const allTargets: Array<{ projectId: DeployProjectId; hostname: string; zone: ManagedDnsZoneName }> = [
     { projectId: "auth", hostname: "auth.hoda5.com", zone: "hoda5.com" },
     { projectId: "net", hostname: "net.teintinu.com", zone: "teintinu.com" },
   ];
+  const targets = allTargets.filter(
+    (target) => !dependencies.onlyProjectId || target.projectId === dependencies.onlyProjectId,
+  );
 
   const results: ProjectPublication[] = [];
   for (const target of targets) {
@@ -725,8 +737,10 @@ function setAll(
   state: PublicationState,
   detail: string,
   now: () => Date,
+  onlyProjectId?: DeployProjectId,
 ): ProjectPublication[] {
-  for (const projectId of ["auth", "net"] as const) {
+  const projectIds = (["auth", "net"] as const).filter((projectId) => !onlyProjectId || projectId === onlyProjectId);
+  for (const projectId of projectIds) {
     publications[projectId] = {
       ...(publications[projectId] ?? {
         projectId,

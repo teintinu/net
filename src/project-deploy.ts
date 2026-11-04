@@ -683,6 +683,10 @@ spec:
               value: "${context.hostname}"
             - name: KUBE_NODE_MANAGER_RUNTIME
               value: "kubernetes"
+            # Nada roda sozinho: o app publicado só converte quando o usuário
+            # clica em "Preparar projeto" (a API dispara a verificação).
+            - name: KUBE_NODE_MANAGER_DISABLE_SCHEDULERS
+              value: "1"
 ${oidcEnv}          ports:
             - containerPort: 17777
           readinessProbe:

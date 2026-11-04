@@ -20,6 +20,11 @@ variáveis em inglês.
 
 ## 2. Regras de produto (inegociáveis)
 
+0. **Nada roda sozinho.** Deploy e verificação de projeto acontecem **somente** quando o usuário clica
+   em **Preparar projeto** (a UI dispara `POST /api/publications/converge` com o `projectId`). O app
+   publicado roda com `KUBE_NODE_MANAGER_DISABLE_SCHEDULERS=1`; merge na branch `production` não
+   publica nada por si só.
+
 1. **Instrução mora no app, não no chat.** Toda orientação e validação aparece na interface, com
    valores prontos para copiar. Se falta um caminho no app, é lacuna de produto — implemente ou
    exponha na UI; não peça ao usuário para executar comandos manuais no servidor.
@@ -86,6 +91,9 @@ variáveis em inglês.
 | `src/cluster-workloads.ts` | inventário read-only do cluster (deployments, ingresses, cert-manager) |
 | `src/project-deploy.ts` | cert-manager, issuer, Ingress, Keycloak/Postgres, gerenciador, import de imagem |
 | `src/publication-runner.ts` | automação ponta a ponta dos projetos (valida, aplica, confirma) |
+| `src/projects.ts` | modelo e validação do projeto (hostname, Git, branch, porta, auth, zona) |
+| `src/project-catalog.ts` | adicionar/alterar/remover projeto (auth e net são somente leitura) |
+| `src/project-backup.ts` | backup criptografado por projeto antes da remoção |
 | `src/project-readiness.ts` | passos lineares por projeto (auto/manual) para a UI |
 | `src/backup.ts` | backup/restauração criptografada (AES-256-GCM + scrypt) |
 | `web/main.tsx` | SPA única (nós, projetos, wizards, backup) |

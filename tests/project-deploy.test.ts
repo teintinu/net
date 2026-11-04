@@ -184,6 +184,8 @@ describe("manager deployment", () => {
     expect(deployScript).toContain("PersistentVolumeClaim");
     expect(deployScript).toContain("XDG_STATE_HOME");
     expect(deployScript).toContain("KUBE_NODE_MANAGER_RUNTIME");
+    expect(deployScript).toContain("KUBE_NODE_MANAGER_DISABLE_SCHEDULERS");
+    expect(deployScript).toContain("Nada roda sozinho");
     const ingressScript = scripts.find((script) => script.includes("kind: Ingress"))!;
     expect(ingressScript).toContain("net.teintinu.com");
     expect(ingressScript).toContain("net-teintinu-tls");

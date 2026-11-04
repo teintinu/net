@@ -11,7 +11,19 @@ import {
 } from "./ssh.ts";
 import { explainSshFailure } from "./errors.ts";
 import { clusterApiEndpoint } from "./cluster.ts";
-import { projectStatusFromPublicationState } from "./projects.ts";
+import {
+  ProjectInputError,
+  defaultBranch,
+  defaultManifestPath,
+  projectStatusFromPublicationState,
+  type ProjectInput,
+} from "./projects.ts";
+import {
+  ProjectConflictError,
+  createProject,
+  removeProjectWithBackup,
+  updateProject,
+} from "./project-catalog.ts";
 import {
   defaultManagerAllowedEmails,
   ensureManagerOidcClient,
@@ -467,6 +479,45 @@ export function createApiHandler(
             }, 502);
           }
           throw error;
+        }
+      }
+
+      if (url.pathname === "/api/projects" && request.method === "POST") {
+        try {
+          const project = createProject(inventory, parseProjectInput(await readJson(request)));
+          return json({ project }, 201);
+        } catch (error) {
+          return projectErrorResponse(error);
+        }
+      }
+
+      const projectAction = url.pathname.match(/^\/api\/projects\/([^/]+)$/);
+      if (projectAction && request.method === "PUT") {
+        const projectId = decodeURIComponent(projectAction[1] ?? "");
+        try {
+          const project = updateProject(inventory, projectId, parseProjectInput(await readJson(request)));
+          return json({ project });
+        } catch (error) {
+          return projectErrorResponse(error);
+        }
+      }
+      if (projectAction && request.method === "DELETE") {
+        const projectId = decodeURIComponent(projectAction[1] ?? "");
+        try {
+          const body = await readJson(request);
+          const backup = await removeProjectWithBackup(inventory, projectId, {
+            confirmation: typeof body.confirmation === "string" ? body.confirmation : "",
+            password: typeof body.backupPassword === "string" ? body.backupPassword : "",
+          });
+          return json({
+            removed: true,
+            backup: {
+              filename: backup.filename,
+              base64: Buffer.from(backup.bytes).toString("base64"),
+            },
+          });
+        } catch (error) {
+          return projectErrorResponse(error);
         }
       }
 
@@ -1130,23 +1181,31 @@ export function createApiHandler(
       }
 
       if (url.pathname === "/api/publications/converge" && request.method === "POST") {
+        const body = await request.json().catch(() => null) as { projectId?: unknown } | null;
+        const requested = typeof body?.projectId === "string" ? body.projectId : null;
+        const onlyProjectId = requested === "net" || requested === "auth" ? requested : undefined;
+        if (requested && !onlyProjectId) {
+          return json({ error: `Projeto '${requested}' não participa da publicação.` }, 400);
+        }
         if (publicationRun) {
           return json({
             started: false,
-            message: "A verificação/publicação automática já está em andamento.",
+            message: "A verificação já está em andamento.",
             publications: readProjectPublications(inventory),
             dnsHealth: readDnsHealth(inventory),
           }, 200);
         }
         publicationRun = (async () => {
           await detectAndFixControlPlane(inventory).catch(() => null);
-          await convergePublications(inventory);
+          await convergePublications(inventory, { onlyProjectId });
         })().finally(() => {
           publicationRun = null;
         });
         return json({
           started: true,
-          message: "Verificação e publicação automática iniciadas.",
+          message: onlyProjectId
+            ? `Verificação de ${onlyProjectId} iniciada.`
+            : "Verificação iniciada.",
         }, 202);
       }
 
@@ -1803,6 +1862,34 @@ function isAllowedHost(header: string | null): boolean {
 function isInternalError(error: unknown, message: string): boolean {
   if (error instanceof TypeError) return true;
   return /SQLITE|UNIQUE constraint|FOREIGN KEY|database is locked|Cannot read propert/i.test(message);
+}
+
+function parseProjectInput(body: Record<string, unknown>): ProjectInput {
+  const text = (key: string): string => (typeof body[key] === "string" ? body[key] as string : "");
+  const port = typeof body.port === "number" ? body.port : Number(text("port") || 0);
+  return {
+    id: text("id"),
+    hostname: text("hostname"),
+    name: text("name"),
+    description: text("description"),
+    repoUrl: text("repoUrl"),
+    branch: text("branch") || defaultBranch,
+    manifestPath: text("manifestPath") || defaultManifestPath,
+    authMode: (text("authMode") || "none") as ProjectInput["authMode"],
+    port,
+    healthPath: text("healthPath") || "/",
+    zone: text("zone") || null,
+  };
+}
+
+function projectErrorResponse(error: unknown): Response {
+  if (error instanceof ProjectInputError) {
+    return json({ error: error.message, field: error.field }, 400);
+  }
+  if (error instanceof ProjectConflictError) {
+    return json({ error: error.message }, error.status);
+  }
+  throw error;
 }
 
 async function addNode(

@@ -53,6 +53,29 @@ interface Project {
   kind: ProjectKind;
   description: string;
   status: ProjectStatus;
+  repoUrl: string;
+  branch: string;
+  manifestPath: string;
+  authMode: ProjectAuthMode;
+  port: number;
+  healthPath: string;
+  zone: string | null;
+}
+
+type ProjectAuthMode = "none" | "optional" | "required";
+
+interface ProjectForm {
+  id: string;
+  hostname: string;
+  name: string;
+  description: string;
+  repoUrl: string;
+  branch: string;
+  manifestPath: string;
+  authMode: ProjectAuthMode;
+  port: string;
+  healthPath: string;
+  zone: string;
 }
 
 interface Node {
@@ -413,6 +436,34 @@ interface AddNodeForm {
 
 const emptyForm: AddNodeForm = { host: "", user: "", port: "22" };
 
+const systemProjectIds = new Set(["auth", "net"]);
+
+const emptyProjectForm: ProjectForm = {
+  id: "",
+  hostname: "",
+  name: "",
+  description: "",
+  repoUrl: "",
+  branch: "production",
+  manifestPath: "deploy/kubernetes.yaml",
+  authMode: "none",
+  port: "8080",
+  healthPath: "/",
+  zone: "",
+};
+
+function downloadBase64(filename: string, base64: string): void {
+  const binary = window.atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
 function wait(milliseconds: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) {
@@ -518,6 +569,17 @@ function App() {
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupError, setBackupError] = useState("");
   const [backupNotice, setBackupNotice] = useState("");
+  const [projectFormOpen, setProjectFormOpen] = useState(false);
+  const [projectFormTarget, setProjectFormTarget] = useState<Project | null>(null);
+  const [projectForm, setProjectForm] = useState<ProjectForm>(emptyProjectForm);
+  const [projectFormBusy, setProjectFormBusy] = useState(false);
+  const [projectFormError, setProjectFormError] = useState("");
+  const [deleteProjectTarget, setDeleteProjectTarget] = useState<Project | null>(null);
+  const [deleteProjectConfirm, setDeleteProjectConfirm] = useState("");
+  const [deleteProjectPassword, setDeleteProjectPassword] = useState("");
+  const [deleteProjectError, setDeleteProjectError] = useState("");
+  const [deleteProjectBusy, setDeleteProjectBusy] = useState(false);
+  const [projectNotice, setProjectNotice] = useState("");
 
   const refresh = useCallback(async (initial = false) => {
     // Sequência evita que uma resposta atrasada sobrescreva uma mais recente.
@@ -650,7 +712,11 @@ function App() {
     setKeycloakCredentialsError("");
     setKeycloakPasswordVisible(false);
     if (project.id === "net") void startManagerImageBuild();
-    void fetch("/api/publications/converge", { method: "POST" }).catch(() => undefined);
+    void fetch("/api/publications/converge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ projectId: project.id }),
+    }).catch(() => undefined);
     try {
       await reloadProjectReadiness(project, { refresh: true });
     } catch (cause) {
@@ -1432,6 +1498,85 @@ function App() {
   const runtime = authSession?.runtime ?? null;
   const runtimeInCluster = runtime?.kind === "kubernetes";
 
+  function openProjectForm(project: Project | null) {
+    setProjectFormError("");
+    setProjectFormTarget(project);
+    setProjectForm(project
+      ? {
+        id: project.id,
+        hostname: project.hostname,
+        name: project.name,
+        description: project.description,
+        repoUrl: project.repoUrl,
+        branch: project.branch,
+        manifestPath: project.manifestPath,
+        authMode: project.authMode,
+        port: String(project.port),
+        healthPath: project.healthPath,
+        zone: project.zone ?? "",
+      }
+      : emptyProjectForm);
+    setProjectFormOpen(true);
+  }
+
+  async function submitProjectForm(event: React.FormEvent) {
+    event.preventDefault();
+    setProjectFormBusy(true);
+    setProjectFormError("");
+    try {
+      const response = await fetch(
+        projectFormTarget ? `/api/projects/${encodeURIComponent(projectFormTarget.id)}` : "/api/projects",
+        {
+          method: projectFormTarget ? "PUT" : "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...projectForm, port: Number(projectForm.port) }),
+        },
+      );
+      const body = await response.json().catch(() => null) as { error?: string } | null;
+      if (!response.ok) throw new Error(body?.error || "Não foi possível salvar o projeto.");
+      setProjectFormOpen(false);
+      setProjectNotice(projectFormTarget
+        ? `Projeto ${projectForm.name} atualizado.`
+        : `Projeto ${projectForm.name} adicionado. Abra "Preparar projeto" para concluir a publicação.`);
+      await refresh();
+    } catch (cause) {
+      setProjectFormError(cause instanceof Error ? cause.message : "Não foi possível salvar o projeto.");
+    } finally {
+      setProjectFormBusy(false);
+    }
+  }
+
+  async function submitProjectRemoval() {
+    if (!deleteProjectTarget) return;
+    setDeleteProjectBusy(true);
+    setDeleteProjectError("");
+    try {
+      const response = await fetch(`/api/projects/${encodeURIComponent(deleteProjectTarget.id)}`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          confirmation: deleteProjectConfirm,
+          backupPassword: deleteProjectPassword,
+        }),
+      });
+      const body = await response.json().catch(() => null) as {
+        error?: string;
+        backup?: { filename: string; base64: string };
+      } | null;
+      if (!response.ok || !body?.backup) {
+        throw new Error(body?.error || "Não foi possível remover o projeto.");
+      }
+      downloadBase64(body.backup.filename, body.backup.base64);
+      setDeleteProjectTarget(null);
+      setProjectNotice(`Projeto ${deleteProjectTarget.name} removido. Backup ${body.backup.filename} baixado.`);
+      await refresh();
+    } catch (cause) {
+      setDeleteProjectError(cause instanceof Error ? cause.message : "Não foi possível remover o projeto.");
+    } finally {
+      setDeleteProjectBusy(false);
+    }
+  }
+
   return (
     <main className="min-h-screen px-4 py-6 text-slate-100 sm:px-8 sm:py-10">
       <div className="mx-auto max-w-7xl">
@@ -1630,12 +1775,27 @@ function App() {
 
         <section className="mb-8 overflow-hidden rounded-2xl border border-slate-800/90 bg-slate-900/55 shadow-lg shadow-black/10">
           <div className="border-b border-slate-800/80 px-5 py-5 sm:px-6">
-            <div className="flex items-center gap-2.5">
-              <h2 className="text-base font-semibold text-slate-100">Projetos</h2>
-              <span className="rounded-md border border-slate-700/80 bg-slate-800/70 px-2 py-0.5 text-xs tabular-nums text-slate-400">
-                {projectCatalog?.projects.length ?? "—"}
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2.5">
+                <h2 className="text-base font-semibold text-slate-100">Projetos</h2>
+                <span className="rounded-md border border-slate-700/80 bg-slate-800/70 px-2 py-0.5 text-xs tabular-nums text-slate-400">
+                  {projectCatalog?.projects.length ?? "—"}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => openProjectForm(null)}
+                className="inline-flex items-center gap-2 rounded-lg bg-emerald-400 px-3 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-300"
+              >
+                <Plus size={14} />
+                Adicionar projeto
+              </button>
             </div>
+            {projectNotice ? (
+              <p role="status" className="mt-2 rounded-lg border border-emerald-400/20 bg-emerald-400/5 px-3 py-2 text-xs leading-relaxed text-emerald-100/90">
+                {projectNotice}
+              </p>
+            ) : null}
             <p className="mt-1 text-xs text-slate-500">
               Prepare os projetos depois dos nós: o DNS autoritativo e o BIND9 dos nameservers são configurados na preparação de cada nó.
             </p>
@@ -1654,14 +1814,40 @@ function App() {
                 <h3 className="mt-4 text-sm font-semibold text-slate-100">{project.name}</h3>
                 <code className="mt-1 text-xs text-emerald-300">{project.hostname}</code>
                 <p className="mt-2 flex-1 text-xs leading-relaxed text-slate-400">{project.description}</p>
-                <button
-                  type="button"
-                  onClick={() => void openProjectPreparation(project)}
-                  className="mt-4 inline-flex w-fit items-center gap-2 rounded-lg border border-slate-700 px-3 py-2 text-xs font-medium text-slate-200 transition hover:border-emerald-400/40 hover:bg-emerald-400/5 hover:text-emerald-200"
-                >
-                  <Wrench size={13} />
-                  Preparar projeto
-                </button>
+                <div className="mt-4 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void openProjectPreparation(project)}
+                    className="inline-flex w-fit items-center gap-2 rounded-lg border border-slate-700 px-3 py-2 text-xs font-medium text-slate-200 transition hover:border-emerald-400/40 hover:bg-emerald-400/5 hover:text-emerald-200"
+                  >
+                    <Wrench size={13} />
+                    Preparar projeto
+                  </button>
+                  {!systemProjectIds.has(project.id) ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => openProjectForm(project)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-2 text-xs font-medium text-slate-300 transition hover:bg-slate-800"
+                      >
+                        Editar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeleteProjectTarget(project);
+                          setDeleteProjectConfirm("");
+                          setDeleteProjectPassword("");
+                          setDeleteProjectError("");
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/30 px-2.5 py-2 text-xs font-medium text-rose-200 transition hover:bg-rose-400/10"
+                      >
+                        <Trash2 size={12} />
+                        Remover
+                      </button>
+                    </>
+                  ) : null}
+                </div>
               </article>
             ))}
             {!projectCatalog && (
@@ -1731,6 +1917,104 @@ function App() {
             <button type="button" onClick={() => setDeleteTarget(null)} className="rounded-lg border border-slate-700 px-4 py-2.5 text-sm text-slate-300 hover:bg-slate-800">Cancelar</button>
             <button type="button" disabled={deleteTarget.role === "control-plane" && nodes.length > 1} onClick={() => void removeNode()} className="inline-flex items-center gap-2 rounded-lg bg-rose-400 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-rose-300 disabled:cursor-not-allowed disabled:opacity-40"><Trash2 size={15} />Excluir cadastro</button>
           </div>
+        </Modal>
+      )}
+
+      {projectFormOpen && (
+        <Modal
+          title={projectFormTarget ? `Editar ${projectFormTarget.name}` : "Adicionar projeto"}
+          description="O projeto é publicado quando o merge chega na branch escolhida; o app aplica o YAML do repositório e verifica o resultado."
+          onClose={() => { if (!projectFormBusy) setProjectFormOpen(false); }}
+        >
+          <form onSubmit={(event) => void submitProjectForm(event)} className="space-y-4">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="Identificador" hint="Minúsculas, números e hífen">
+                <input
+                  required
+                  autoFocus={!projectFormTarget}
+                  disabled={Boolean(projectFormTarget)}
+                  value={projectForm.id}
+                  onChange={(event) => setProjectForm({ ...projectForm, id: event.target.value })}
+                  placeholder="condominio"
+                  className="form-input disabled:opacity-60"
+                />
+              </Field>
+              <Field label="Nome">
+                <input required value={projectForm.name} onChange={(event) => setProjectForm({ ...projectForm, name: event.target.value })} placeholder="Condomínio" className="form-input" />
+              </Field>
+            </div>
+            <Field label="Hostname público" hint="Sem http://. Subdomínios de hoda5.com e teintinu.com têm DNS automático.">
+              <input required value={projectForm.hostname} onChange={(event) => setProjectForm({ ...projectForm, hostname: event.target.value })} placeholder="condominio.hoda5.com" className="form-input" />
+            </Field>
+            <Field label="Repositório Git" hint="https://… ou git@host:owner/repo">
+              <input required value={projectForm.repoUrl} onChange={(event) => setProjectForm({ ...projectForm, repoUrl: event.target.value })} placeholder="https://github.com/teintinu/condominio" className="form-input" />
+            </Field>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="Branch de publicação">
+                <input required value={projectForm.branch} onChange={(event) => setProjectForm({ ...projectForm, branch: event.target.value })} placeholder="production" className="form-input" />
+              </Field>
+              <Field label="YAML de deploy" hint="Caminho relativo no repositório">
+                <input required value={projectForm.manifestPath} onChange={(event) => setProjectForm({ ...projectForm, manifestPath: event.target.value })} placeholder="deploy/kubernetes.yaml" className="form-input" />
+              </Field>
+            </div>
+            <div className="grid gap-4 sm:grid-cols-[1fr_130px_1fr]">
+              <Field label="Autenticação">
+                <select value={projectForm.authMode} onChange={(event) => setProjectForm({ ...projectForm, authMode: event.target.value as ProjectAuthMode })} className="form-input">
+                  <option value="none">Nenhuma</option>
+                  <option value="optional">Opcional (login Keycloak)</option>
+                  <option value="required">Obrigatória (login Keycloak)</option>
+                </select>
+              </Field>
+              <Field label="Porta">
+                <input type="number" min="1" max="65535" required value={projectForm.port} onChange={(event) => setProjectForm({ ...projectForm, port: event.target.value })} className="form-input" />
+              </Field>
+              <Field label="Health check">
+                <input required value={projectForm.healthPath} onChange={(event) => setProjectForm({ ...projectForm, healthPath: event.target.value })} placeholder="/" className="form-input" />
+              </Field>
+            </div>
+            <Field label="Zona DNS" hint="Deixe vazio para detectar automaticamente quando o domínio é gerenciado pelo app.">
+              <input value={projectForm.zone} onChange={(event) => setProjectForm({ ...projectForm, zone: event.target.value })} placeholder="hoda5.com" className="form-input" />
+            </Field>
+            <Field label="Descrição/objetivo" hint="Usada pela LLM para descobrir a arquitetura. Sem segredos.">
+              <textarea rows={3} value={projectForm.description} onChange={(event) => setProjectForm({ ...projectForm, description: event.target.value })} placeholder="Site da ecovila: páginas públicas, sem login, banco SQLite." className="form-input" />
+            </Field>
+            {projectFormError && <p role="alert" className="text-xs text-rose-300">{projectFormError}</p>}
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" disabled={projectFormBusy} onClick={() => setProjectFormOpen(false)} className="rounded-lg border border-slate-700 px-4 py-2.5 text-sm text-slate-300 hover:bg-slate-800 disabled:opacity-50">Cancelar</button>
+              <button type="submit" disabled={projectFormBusy} className="inline-flex items-center gap-2 rounded-lg bg-emerald-400 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50">
+                {projectFormBusy && <LoaderCircle size={15} className="animate-spin" />}
+                {projectFormTarget ? "Salvar alterações" : "Adicionar projeto"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {deleteProjectTarget && (
+        <Modal
+          title={`Remover ${deleteProjectTarget.name}?`}
+          description={`${deleteProjectTarget.hostname} sai do catálogo depois de gerar um backup criptografado.`}
+          onClose={() => { if (!deleteProjectBusy) setDeleteProjectTarget(null); }}
+        >
+          <form onSubmit={(event) => { event.preventDefault(); void submitProjectRemoval(); }} className="space-y-4">
+            <div className="rounded-xl border border-amber-400/20 bg-amber-400/5 p-4 text-xs leading-relaxed text-amber-100/80">
+              O backup inclui o cadastro, o DNS do projeto e os segredos do projeto. A senha não fica salva em lugar nenhum: sem ela o arquivo não pode ser aberto.
+            </div>
+            <Field label="Confirme o identificador" hint={`Digite ${deleteProjectTarget.id}`}>
+              <input required value={deleteProjectConfirm} onChange={(event) => setDeleteProjectConfirm(event.target.value)} placeholder={deleteProjectTarget.id} className="form-input" />
+            </Field>
+            <Field label="Senha do backup" hint="Mínimo de 12 caracteres">
+              <input required type="password" minLength={12} value={deleteProjectPassword} onChange={(event) => setDeleteProjectPassword(event.target.value)} className="form-input" />
+            </Field>
+            {deleteProjectError && <p role="alert" className="text-xs text-rose-300">{deleteProjectError}</p>}
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" disabled={deleteProjectBusy} onClick={() => setDeleteProjectTarget(null)} className="rounded-lg border border-slate-700 px-4 py-2.5 text-sm text-slate-300 hover:bg-slate-800 disabled:opacity-50">Cancelar</button>
+              <button type="submit" disabled={deleteProjectBusy} className="inline-flex items-center gap-2 rounded-lg bg-rose-400 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-rose-300 disabled:cursor-not-allowed disabled:opacity-50">
+                {deleteProjectBusy ? <LoaderCircle size={15} className="animate-spin" /> : <Trash2 size={15} />}
+                Baixar backup e remover
+              </button>
+            </div>
+          </form>
         </Modal>
       )}
 
