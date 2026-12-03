@@ -330,19 +330,28 @@ if /usr/local/bin/k3s ctr images ls -q 2>/dev/null | grep -q '${lookup}'; then e
   const restart = await runRemote(node, `set -eu
 K() { if [ "$(id -u)" -eq 0 ]; then /usr/local/bin/k3s kubectl "$@"; else sudo -n /usr/local/bin/k3s kubectl "$@"; fi; }
 if K -n ${managerNamespace} get deployment ${managerDeployment} >/dev/null 2>&1; then
+  # Garante o rolling update mesmo quando o build é disparado isoladamente:
+  # o pod novo passa em /ready antes de o antigo ser encerrado.
+  K -n ${managerNamespace} patch deployment ${managerDeployment} --type=merge \\
+    -p '{"spec":{"strategy":{"type":"RollingUpdate","rollingUpdate":{"maxUnavailable":0,"maxSurge":1}}}}' >/dev/null 2>&1 || true
   K -n ${managerNamespace} set image deployment/${managerDeployment} app='${config.image}' >/dev/null 2>&1 || true
   # A tag pode ser a mesma: o restart é obrigatório para o pod pegar a imagem recém-importada.
   K -n ${managerNamespace} rollout restart deployment/${managerDeployment} >/dev/null 2>&1 || true
   K -n ${managerNamespace} rollout status deployment/${managerDeployment} --timeout=300s >/dev/null 2>&1 || true
   ready="$(K -n ${managerNamespace} get deployment ${managerDeployment} -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
-  printf 'MANAGER_RESTARTED=%s\\n' "\${ready:-0}"
+  updated="$(K -n ${managerNamespace} get deployment ${managerDeployment} -o jsonpath='{.status.updatedReplicas}' 2>/dev/null || true)"
+  available="$(K -n ${managerNamespace} get deployment ${managerDeployment} -o jsonpath='{.status.availableReplicas}' 2>/dev/null || true)"
+  printf 'MANAGER_RESTARTED=%s\\nMANAGER_UPDATED=%s\\nMANAGER_AVAILABLE=%s\\n' \
+    "\${ready:-0}" "\${updated:-0}" "\${available:-0}"
 else
   echo "MANAGER_ABSENT"
 fi`, restartTimeoutMs);
   const restarted = restart.includes("MANAGER_RESTARTED=");
   if (restarted) {
     const ready = Number(restart.match(/MANAGER_RESTARTED=(\d+)/)?.[1] ?? "0");
-    if (!Number.isFinite(ready) || ready < 1) {
+    const updated = Number(restart.match(/MANAGER_UPDATED=(\d+)/)?.[1] ?? ready);
+    const available = Number(restart.match(/MANAGER_AVAILABLE=(\d+)/)?.[1] ?? ready);
+    if (!Number.isFinite(ready) || ready < 1 || updated < 1 || available < 1) {
       throw new ManagerImageError(
         "IMAGE_RESTART_FAILED",
         "A imagem foi importada, mas o deployment do gerenciador não ficou pronto após o reinício.",

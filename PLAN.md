@@ -167,7 +167,9 @@ ns1.hoda5.com ── transferência de zona autenticada ──> ns2.hoda5.com
 2. Validar pré-requisitos e mostrar o hostname, recursos, permissões e mudanças previstas.
 3. Executar automaticamente etapas verificáveis, pulando as já satisfeitas.
 4. Aguardar uma ação manual (por exemplo, delegação DNS ou configuração SMTP) e validar antes de prosseguir.
-5. Instalar recursos Kubernetes, validar DNS/TLS/health e salvar o estado do projeto.
+5. Instalar recursos Kubernetes, validar DNS/TLS e as sondas obrigatórias `/health` (liveness) e
+   `/ready` (readiness) e salvar o estado do projeto. O deploy usa rolling update
+   (`maxUnavailable: 0`): a versão antiga continua no ar até o pod novo ficar pronto.
 6. Exibir estado final e procedimento de backup/restauração próprios do projeto.
 
 ### 3. Criar e expandir o cluster

@@ -75,6 +75,15 @@ const certManagerVersion = "v1.16.2";
 const clusterIssuerName = "letsencrypt-prod";
 /** Middleware do Traefik que leva todo acesso HTTP para HTTPS (cookie de login é Secure). */
 const httpsRedirectMiddlewareName = "redirect-https";
+/**
+ * Revisão do manifesto de deploy. Fica anotada no pod template: quando o
+ * manifesto ganha sondas/estratégia novas, a verificação deixa de considerar
+ * o deployment antigo como "já validado" e aplica a revisão atual (rolling
+ * update, sem derrubar a versão que está no ar).
+ */
+export const deploySpecRevision = "health-ready-v2";
+/** Nome do middleware que traduz /ready para a rota nativa do Keycloak. */
+const readyRewriteMiddlewareName = "ready-rewrite";
 const managerImageDefault = process.env.KUBE_NODE_MANAGER_MANAGER_IMAGE?.trim() || "kube-node-manager:runtime";
 const keycloakImageDefault = "quay.io/keycloak/keycloak:26.0.7";
 const postgresImageDefault = "postgres:16-alpine";
@@ -83,6 +92,7 @@ async function verifyKubernetesReady(
   node: ManagedNode,
   namespace: string,
   deployment: string,
+  specRevision: string,
   runRemote: RemoteRunner,
 ): Promise<StepVerification> {
   const output = await runRemote(node, `set -eu
@@ -91,26 +101,63 @@ if ! K get namespace '${namespace}' >/dev/null 2>&1; then echo "NAMESPACE_MISSIN
 if ! K -n '${namespace}' get deployment '${deployment}' >/dev/null 2>&1; then echo "DEPLOYMENT_MISSING"; exit 0; fi
 ready="$(K -n '${namespace}' get deployment '${deployment}' -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
 desired="$(K -n '${namespace}' get deployment '${deployment}' -o jsonpath='{.spec.replicas}' 2>/dev/null || true)"
-printf 'READY=%s\nDESIRED=%s\n' "\${ready:-0}" "\${desired:-0}"`, 60_000);
+updated="$(K -n '${namespace}' get deployment '${deployment}' -o jsonpath='{.status.updatedReplicas}' 2>/dev/null || true)"
+available="$(K -n '${namespace}' get deployment '${deployment}' -o jsonpath='{.status.availableReplicas}' 2>/dev/null || true)"
+generation="$(K -n '${namespace}' get deployment '${deployment}' -o jsonpath='{.metadata.generation}' 2>/dev/null || true)"
+observed="$(K -n '${namespace}' get deployment '${deployment}' -o jsonpath='{.status.observedGeneration}' 2>/dev/null || true)"
+spec="$(K -n '${namespace}' get deployment '${deployment}' -o jsonpath='{.spec.template.metadata.annotations.kube-node-manager\\.io/deploy-spec}' 2>/dev/null || true)"
+printf 'READY=%s\\nDESIRED=%s\\nUPDATED=%s\\nAVAILABLE=%s\\nGENERATION=%s\\nOBSERVED=%s\\nSPEC=%s\\n' \\
+  "\${ready:-0}" "\${desired:-0}" "\${updated:-0}" "\${available:-0}" "\${generation:-0}" "\${observed:-0}" "\${spec:-}"
+`, 60_000);
   if (output.includes("NAMESPACE_MISSING")) {
     return { done: false, detail: `namespace ${namespace} ainda não existe` };
   }
   if (output.includes("DEPLOYMENT_MISSING")) {
     return { done: false, detail: `deployment ${deployment} ainda não existe` };
   }
-  const ready = Number(output.match(/READY=(\d+)/)?.[1] ?? 0);
-  const desired = Number(output.match(/DESIRED=(\d+)/)?.[1] ?? 0);
-  return {
-    done: desired > 0 && ready >= desired,
-    detail: desired > 0 && ready >= desired
-      ? `${namespace}/${deployment} com ${ready}/${desired} réplicas prontas`
-      : `${namespace}/${deployment} com ${ready}/${desired} réplicas prontas`,
-  };
+  const number = (label: string): number => Number(output.match(new RegExp(`${label}=(\\d+)`))?.[1] ?? 0);
+  const ready = number("READY");
+  const desired = number("DESIRED");
+  const updated = number("UPDATED");
+  const available = number("AVAILABLE");
+  const generation = number("GENERATION");
+  const observed = number("OBSERVED");
+  const spec = output.match(/SPEC=(.*)/)?.[1]?.trim() ?? "";
+  const revisionCurrent = spec === specRevision;
+  // Só considera pronto quando a revisão nova foi observada e TODOS os pods
+  // desejados já são da versão atual: um pod antigo Ready não pode "validar"
+  // um deployment que ainda está no meio do rolling update.
+  const healthy = desired > 0 &&
+    ready >= desired &&
+    updated >= desired &&
+    available >= desired &&
+    observed >= generation;
+  const done = healthy && revisionCurrent;
+  const detail = done
+    ? `${namespace}/${deployment} com ${ready}/${desired} réplicas prontas na revisão ${specRevision}; os pods antigos estão sendo encerrados`
+    : [
+      `${namespace}/${deployment} com ${ready}/${desired} réplicas prontas`,
+      `${updated}/${desired} atualizadas`,
+      revisionCurrent ? null : `revisão de deploy ${spec || "antiga"} (o app aplica ${specRevision})`,
+      observed >= generation ? null : "aguardando o controlador observar a geração atual",
+    ].filter((item): item is string => item !== null).join(", ");
+  return { done, detail };
+}
+
+/**
+ * Rotas de saúde publicadas no Ingress do projeto. O Keycloak expõe as sondas
+ * na porta de management (9000) e usa `/health/ready`; o middleware traduz
+ * `/ready` para essa rota nativa.
+ */
+export interface IngressHealthRouting {
+  port: number;
+  rewriteReady: boolean;
 }
 
 async function verifyIngressReady(
   node: ManagedNode,
   context: DeployContext,
+  health: IngressHealthRouting | null,
   runRemote: RemoteRunner,
 ): Promise<StepVerification> {
   const output = await runRemote(node, `set -eu
@@ -119,20 +166,36 @@ if ! K -n '${context.namespace}' get ingress '${context.ingressName}' >/dev/null
 host="$(K -n '${context.namespace}' get ingress '${context.ingressName}' -o jsonpath='{.spec.rules[0].host}' 2>/dev/null || true)"
 tls="$(K -n '${context.namespace}' get ingress '${context.ingressName}' -o jsonpath='{.spec.tls[0].secretName}' 2>/dev/null || true)"
 redirect="$(K -n '${context.namespace}' get ingress '${context.ingressName}' -o jsonpath='{.metadata.annotations.traefik\\.ingress\\.kubernetes\\.io/router\\.middlewares}' 2>/dev/null || true)"
-printf 'HOST=%s\nTLS=%s\nREDIRECT=%s\n' "$host" "$tls" "$redirect"`, 60_000);
+paths="$(K -n '${context.namespace}' get ingress '${context.ingressName}' -o jsonpath='{range .spec.rules[0].http.paths[*]}{.path}{" "}{end}' 2>/dev/null || true)"
+printf 'HOST=%s\\nTLS=%s\\nREDIRECT=%s\\nPATHS=%s\\n' "$host" "$tls" "$redirect" "$paths"`, 60_000);
   if (output.includes("INGRESS_MISSING")) {
     return { done: false, detail: `Ingress ${context.ingressName} ainda não existe` };
   }
   const host = output.match(/HOST=(\S+)/)?.[1] ?? "";
   const tls = output.match(/TLS=(\S+)/)?.[1] ?? "";
   const redirect = output.match(/REDIRECT=(.*)/)?.[1]?.trim() ?? "";
+  const paths = output.match(/PATHS=(.*)/)?.[1]?.trim().split(/\s+/).filter(Boolean) ?? [];
   const httpsRedirect = redirect.includes(httpsRedirectMiddlewareName);
-  const done = host === context.hostname && tls === context.tlsSecretName && httpsRedirect;
+  const requiredPathList = health ? ["/health", "/ready"] : [];
+  const missingPaths = requiredPathList.filter((path) => !paths.includes(path));
+  const readyRewrite = !health?.rewriteReady || redirect.includes(readyRewriteMiddlewareName);
+  const done = host === context.hostname &&
+    tls === context.tlsSecretName &&
+    httpsRedirect &&
+    missingPaths.length === 0 &&
+    readyRewrite;
   return {
     done,
     detail: done
-      ? `Ingress ${context.namespace}/${context.ingressName} com host ${host}, TLS ${tls} e redirecionamento HTTPS`
-      : `Ingress ${context.namespace}/${context.ingressName} diverge (host ${host || "ausente"}, TLS ${tls || "ausente"}, HTTPS ${httpsRedirect ? "redirecionando" : "sem redirecionamento"})`,
+      ? `Ingress ${context.namespace}/${context.ingressName} com host ${host}, TLS ${tls}, redirecionamento HTTPS${requiredPathList.length > 0 ? ` e sondas ${requiredPathList.join(" e ")}` : ""}`
+      : [
+        `Ingress ${context.namespace}/${context.ingressName} diverge`,
+        `host ${host || "ausente"}`,
+        `TLS ${tls || "ausente"}`,
+        httpsRedirect ? "redirecionando" : "sem redirecionamento HTTPS",
+        missingPaths.length > 0 ? `faltam as rotas ${missingPaths.join(" e ")}` : null,
+        readyRewrite ? null : `falta o middleware ${readyRewriteMiddlewareName}`,
+      ].filter((item): item is string => item !== null).join(", "),
   };
 }
 
@@ -215,7 +278,7 @@ K -n cert-manager rollout status deployment/cert-manager --timeout=240s >/dev/nu
 K -n cert-manager rollout status deployment/cert-manager-webhook --timeout=240s >/dev/null 2>&1 || true
 K -n cert-manager rollout status deployment/cert-manager-cainjector --timeout=240s >/dev/null 2>&1 || true
 if ! K get clusterissuer '${clusterIssuerName}' >/dev/null 2>&1; then
-  cat <<YAML | K apply -f - >/dev/null
+  cat <<'YAML' | K apply -f - >/dev/null
 apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata:
@@ -269,16 +332,51 @@ export async function ensureNamespaceAndIngress(
   servicePort: number,
   onProgress: (progress: DeployProgress) => void,
   runRemote: RemoteRunner = runRemoteScript,
+  health: IngressHealthRouting | null = null,
 ): Promise<void> {
-  const before = await verifyIngressReady(node, context, runRemote);
+  const before = await verifyIngressReady(node, context, health, runRemote);
   if (before.done) {
     report(onProgress, "ingress", "skipped", `Já estava validado: ${before.detail}.`);
     return;
   }
   report(onProgress, "ingress", "running", before.detail);
+  const middlewares = [`${context.namespace}-${httpsRedirectMiddlewareName}@kubernetescrd`];
+  if (health?.rewriteReady) {
+    middlewares.push(`${context.namespace}-${readyRewriteMiddlewareName}@kubernetescrd`);
+  }
+  const readyRewrite = health?.rewriteReady
+    ? `---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: ${readyRewriteMiddlewareName}
+  namespace: ${context.namespace}
+spec:
+  replacePathRegex:
+    regex: ^/ready$
+    replacement: /health/ready
+`
+    : "";
+  const healthPaths = health
+    ? `          - path: /health
+            pathType: Exact
+            backend:
+              service:
+                name: ${serviceName}
+                port:
+                  number: ${health.port}
+          - path: /ready
+            pathType: Exact
+            backend:
+              service:
+                name: ${serviceName}
+                port:
+                  number: ${health.port}
+`
+    : "";
   const script = `set -eu
 K() { if [ "$(id -u)" -eq 0 ]; then /usr/local/bin/k3s kubectl "$@"; else sudo -n /usr/local/bin/k3s kubectl "$@"; fi; }
-cat <<YAML | K apply -f - >/dev/null
+cat <<'YAML' | K apply -f - >/dev/null
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -293,7 +391,7 @@ spec:
   redirectScheme:
     scheme: https
     permanent: true
----
+${readyRewrite}---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -301,7 +399,7 @@ metadata:
   namespace: ${context.namespace}
   annotations:
     cert-manager.io/cluster-issuer: ${clusterIssuerName}
-    traefik.ingress.kubernetes.io/router.middlewares: ${context.namespace}-${httpsRedirectMiddlewareName}@kubernetescrd
+    traefik.ingress.kubernetes.io/router.middlewares: ${middlewares.join(",")}
 spec:
   ingressClassName: traefik
   tls:
@@ -318,7 +416,7 @@ spec:
                 name: ${serviceName}
                 port:
                   number: ${servicePort}
-YAML
+${healthPaths}YAML
 echo "INGRESS_APPLIED"`;
   const output = await runRemote(node, script, 120_000);
   if (!output.includes("INGRESS_APPLIED")) {
@@ -329,7 +427,7 @@ echo "INGRESS_APPLIED"`;
       502,
     );
   }
-  const after = await verifyIngressReady(node, context, runRemote);
+  const after = await verifyIngressReady(node, context, health, runRemote);
   if (!after.done) {
     failStep(
       onProgress,
@@ -352,8 +450,11 @@ export async function deployKeycloak(
   onProgress: (progress: DeployProgress) => void,
   runRemote: RemoteRunner = runRemoteScript,
 ): Promise<void> {
-  await ensureNamespaceAndIngress(node, context, "keycloak", 8080, onProgress, runRemote);
-  const verifyKeycloak = () => verifyKubernetesReady(node, context.namespace, "keycloak", runRemote);
+  await ensureNamespaceAndIngress(node, context, "keycloak", 8080, onProgress, runRemote, {
+    port: 9000,
+    rewriteReady: true,
+  });
+  const verifyKeycloak = () => verifyKubernetesReady(node, context.namespace, "keycloak", deploySpecRevision, runRemote);
   const before = await verifyKeycloak();
   if (before.done) {
     report(onProgress, "keycloak", "skipped", `Já estava validado: ${before.detail}.`);
@@ -448,8 +549,12 @@ spec:
   selector:
     app: keycloak
   ports:
-    - port: 8080
+    - name: http
+      port: 8080
       targetPort: 8080
+    - name: management
+      port: 9000
+      targetPort: 9000
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -458,8 +563,15 @@ metadata:
   namespace: ${context.namespace}
 spec:
   replicas: 1
+  revisionHistoryLimit: 3
+  progressDeadlineSeconds: 600
+  minReadySeconds: 10
+  # Zero downtime: o pod novo fica Ready antes de o antigo ser encerrado.
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app: keycloak
@@ -467,7 +579,10 @@ spec:
     metadata:
       labels:
         app: keycloak
+      annotations:
+        kube-node-manager.io/deploy-spec: "${deploySpecRevision}"
     spec:
+      terminationGracePeriodSeconds: 60
       containers:
         - name: keycloak
           image: ${context.keycloakImage}
@@ -493,6 +608,10 @@ spec:
               value: "true"
             - name: KC_HEALTH_ENABLED
               value: "true"
+            # Sondas com checagem de banco: /health/ready só responde 200 com o
+            # Postgres acessível (a checagem de DB exige métricas habilitadas).
+            - name: KC_METRICS_ENABLED
+              value: "true"
             - name: KEYCLOAK_ADMIN
               valueFrom:
                 secretKeyRef:
@@ -506,14 +625,32 @@ spec:
             - name: JAVA_OPTS_APPEND
               value: "-XX:MaxRAMPercentage=60.0"
           ports:
-            - containerPort: 8080
+            - name: http
+              containerPort: 8080
+            - name: management
+              containerPort: 9000
+          startupProbe:
+            httpGet:
+              path: /health/started
+              port: 9000
+            periodSeconds: 10
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 9000
+            periodSeconds: 10
+            failureThreshold: 3
           readinessProbe:
             httpGet:
-              path: /realms/master
-              port: 8080
-            initialDelaySeconds: 20
-            periodSeconds: 10
-            failureThreshold: 30
+              path: /health/ready
+              port: 9000
+            periodSeconds: 5
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 10"]
           resources:
             requests:
               memory: 1Gi
@@ -578,7 +715,7 @@ printf 'OIDC_CLIENT=%s\\n' "\${oidc:-none}"
   }
   report(onProgress, "manager-image", "completed", `Imagem ${context.managerImage} presente no containerd.`);
   await ensureNamespaceAndIngress(node, context, "manager", 17777, onProgress, runRemote);
-  const verifyManager = () => verifyKubernetesReady(node, context.namespace, "manager", runRemote);
+  const verifyManager = () => verifyKubernetesReady(node, context.namespace, "manager", deploySpecRevision, runRemote);
   const before = await verifyManager();
   const oidcApplied = Boolean(
     context.oidc && imageCheck.includes(`OIDC_CLIENT=${context.oidc.clientId}`),
@@ -624,7 +761,7 @@ stringData:
     : "";
   const script = `set -eu
 K() { if [ "$(id -u)" -eq 0 ]; then /usr/local/bin/k3s kubectl "$@"; else sudo -n /usr/local/bin/k3s kubectl "$@"; fi; }
-cat <<YAML | K apply -f - >/dev/null
+cat <<'YAML' | K apply -f - >/dev/null
 ${oidcSecret}apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -656,8 +793,16 @@ metadata:
   namespace: ${context.namespace}
 spec:
   replicas: 1
+  revisionHistoryLimit: 3
+  progressDeadlineSeconds: 600
+  minReadySeconds: 5
+  # Zero downtime: o pod novo só substitui o antigo depois de /ready responder
+  # 200. Os dois compartilham o PVC por poucos segundos (SQLite com timeout).
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app: manager
@@ -665,7 +810,10 @@ spec:
     metadata:
       labels:
         app: manager
+      annotations:
+        kube-node-manager.io/deploy-spec: "${deploySpecRevision}"
     spec:
+      terminationGracePeriodSeconds: 30
       containers:
         - name: app
           image: ${context.managerImage}
@@ -689,12 +837,29 @@ spec:
               value: "1"
 ${oidcEnv}          ports:
             - containerPort: 17777
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 17777
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 17777
+            periodSeconds: 10
+            failureThreshold: 3
           readinessProbe:
             httpGet:
-              path: /
+              path: /ready
               port: 17777
-            initialDelaySeconds: 10
-            periodSeconds: 10
+            periodSeconds: 5
+            failureThreshold: 2
+            successThreshold: 1
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]
           volumeMounts:
             - name: data
               mountPath: /data
@@ -733,12 +898,21 @@ echo "MANAGER_APPLIED"`;
 /* Verificação final (certificado + resposta HTTPS)                    */
 /* ------------------------------------------------------------------ */
 
+export interface DeploymentVerification {
+  certificateReady: boolean;
+  httpsStatus: string | null;
+  ingressAddress: string | null;
+  /** Status de /health (liveness) e /ready (readiness) no hostname público. */
+  healthStatus: string | null;
+  readyStatus: string | null;
+}
+
 export async function verifyProjectDeployment(
   node: ManagedNode,
   context: DeployContext,
   onProgress: (progress: DeployProgress) => void,
   runRemote: RemoteRunner = runRemoteScript,
-): Promise<{ certificateReady: boolean; httpsStatus: string | null; ingressAddress: string | null }> {
+): Promise<DeploymentVerification> {
   report(onProgress, "verify", "running", `Aguardando o certificado de ${context.hostname} e testando HTTPS.`);
   const script = `set -eu
 K() { if [ "$(id -u)" -eq 0 ]; then /usr/local/bin/k3s kubectl "$@"; else sudo -n /usr/local/bin/k3s kubectl "$@"; fi; }
@@ -754,24 +928,33 @@ printf 'CERT_READY=%s\\n' "$cert"
 address="$(K -n ${context.namespace} get ingress '${context.ingressName}' -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
 printf 'INGRESS_ADDRESS=%s\\n' "\${address:-none}"
 status="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -k "https://${context.hostname}/" 2>/dev/null || echo 000)"
-printf 'HTTPS_STATUS=%s\\n' "$status"
+health="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -k "https://${context.hostname}/health" 2>/dev/null || echo 000)"
+ready="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -k "https://${context.hostname}/ready" 2>/dev/null || echo 000)"
+printf 'HTTPS_STATUS=%s\\nHEALTH_STATUS=%s\\nREADY_STATUS=%s\\n' "$status" "$health" "$ready"
 echo "VERIFY_DONE"`;
   const output = await runRemote(node, script, 6 * 60_000);
   const certificateReady = output.includes("CERT_READY=yes");
   const httpsStatus = output.match(/HTTPS_STATUS=(\d{3})/)?.[1] ?? null;
   const ingressAddress = output.match(/INGRESS_ADDRESS=(\S+)/)?.[1] ?? null;
+  const healthStatus = output.match(/HEALTH_STATUS=(\d{3})/)?.[1] ?? null;
+  const readyStatus = output.match(/READY_STATUS=(\d{3})/)?.[1] ?? null;
+  const probesReady = healthStatus === "200" && readyStatus === "200";
   report(
     onProgress,
     "verify",
-    certificateReady && httpsStatus !== null && httpsStatus !== "000" ? "completed" : "completed",
-    certificateReady
-      ? `Certificado emitido para ${context.hostname} e HTTPS respondeu ${httpsStatus ?? "?"}.`
-      : `Certificado de ${context.hostname} ainda pendente${httpsStatus && httpsStatus !== "000" ? ` (HTTPS ${httpsStatus})` : ""}. O cert-manager continua tentando; confira a delegação DNS do domínio.`,
+    "completed",
+    certificateReady && probesReady
+      ? `Certificado emitido para ${context.hostname}; /health e /ready responderam 200 e HTTPS respondeu ${httpsStatus ?? "?"}.`
+      : certificateReady
+        ? `Certificado emitido para ${context.hostname}, mas as sondas ainda não confirmaram 200 (/health ${healthStatus ?? "?"}, /ready ${readyStatus ?? "?"}); o app continua verificando.`
+        : `Certificado de ${context.hostname} ainda pendente${httpsStatus && httpsStatus !== "000" ? ` (HTTPS ${httpsStatus})` : ""}. O cert-manager continua tentando; confira a delegação DNS do domínio.`,
   );
   return {
     certificateReady,
     httpsStatus,
     ingressAddress: ingressAddress === "none" ? null : ingressAddress,
+    healthStatus,
+    readyStatus,
   };
 }
 

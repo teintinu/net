@@ -31,6 +31,12 @@ export interface ManagedProject extends ProjectInput {
 export const defaultBranch = "production";
 export const defaultManifestPath = "deploy/kubernetes.yaml";
 export const managedZones = ["hoda5.com", "teintinu.com"] as const;
+/**
+ * Contrato obrigatório de todo projeto publicado: liveness em `/health` e
+ * readiness em `/ready`. As duas rotas são verificadas depois de cada deploy.
+ */
+export const healthCheckPath = "/health";
+export const readinessCheckPath = "/ready";
 
 export const initialProjects: ReadonlyArray<
   Omit<ManagedProject, "status" | "createdAt" | "updatedAt">
@@ -46,7 +52,7 @@ export const initialProjects: ReadonlyArray<
     manifestPath: "",
     authMode: "required",
     port: 8080,
-    healthPath: "/realms/master",
+    healthPath: healthCheckPath,
     zone: "hoda5.com",
   },
   {
@@ -60,7 +66,7 @@ export const initialProjects: ReadonlyArray<
     manifestPath: "",
     authMode: "required",
     port: 17777,
-    healthPath: "/",
+    healthPath: healthCheckPath,
     zone: "teintinu.com",
   },
 ];
@@ -170,8 +176,11 @@ export function validateProjectInput(input: ProjectInput): ProjectInput {
   }
 
   const healthPath = requireText(input.healthPath ?? "", "healthPath", "Informe o caminho de health check.");
-  if (!healthPath.startsWith("/") || /\s/.test(healthPath) || healthPath.length > 200) {
-    throw new ProjectInputError("healthPath", "O health check deve começar com / e não ter espaços.");
+  if (healthPath !== healthCheckPath) {
+    throw new ProjectInputError(
+      "healthPath",
+      `Todo projeto expõe ${healthCheckPath} (liveness) e ${readinessCheckPath} (readiness); o health check é sempre ${healthCheckPath}.`,
+    );
   }
 
   const zone = input.zone?.trim().toLowerCase() || null;

@@ -140,6 +140,9 @@ describe("buildManagerImage", () => {
     expect(scripts[0]).toContain("uname -m");
     expect(scripts[1]).toContain("k3s ctr images ls");
     expect(scripts[2]).toContain("set image deployment/manager");
+    expect(scripts[2]).toContain("RollingUpdate");
+    expect(scripts[2]).toContain("maxUnavailable");
+    expect(scripts[2]).toContain("rollout status");
     expect(result).toMatchObject({
       image: "kube-node-manager:local",
       imported: true,

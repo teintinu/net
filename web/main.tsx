@@ -25,6 +25,7 @@ import {
   Copy,
   KeyRound,
 } from "lucide-react";
+import { InfrastructureSection } from "./infrastructure.tsx";
 
 type Role = "control-plane" | "worker";
 type DnsNodeRole = "none" | "ns1" | "ns2";
@@ -278,7 +279,7 @@ interface PublicationCheck {
 interface ProjectPublication {
   projectId: "auth" | "net";
   hostname: string;
-  state: "waiting-dns" | "waiting-registrar" | "waiting-image" | "deploying" | "waiting-certificate" | "published" | "failed";
+  state: "waiting-dns" | "waiting-registrar" | "waiting-image" | "deploying" | "waiting-certificate" | "waiting-health" | "published" | "failed";
   checks: PublicationCheck[];
   detail: string;
   steps: Array<{ stepId: string; state: string; message: string }>;
@@ -448,7 +449,7 @@ const emptyProjectForm: ProjectForm = {
   manifestPath: "deploy/kubernetes.yaml",
   authMode: "none",
   port: "8080",
-  healthPath: "/",
+  healthPath: "/health",
   zone: "",
 };
 
@@ -1512,7 +1513,8 @@ function App() {
         manifestPath: project.manifestPath,
         authMode: project.authMode,
         port: String(project.port),
-        healthPath: project.healthPath,
+        // Contrato fixo do app: liveness em /health e readiness em /ready.
+        healthPath: "/health",
         zone: project.zone ?? "",
       }
       : emptyProjectForm);
@@ -1597,6 +1599,13 @@ function App() {
             </div>
           </div>
           <div className="flex items-center gap-3">
+            <a
+              href="#infraestrutura"
+              className="inline-flex items-center gap-2 rounded-xl border border-sky-400/20 bg-sky-400/5 px-3.5 py-2.5 text-sm font-medium text-sky-200 transition hover:border-sky-400/40 hover:bg-sky-400/10"
+            >
+              <Activity size={15} />
+              Infraestrutura
+            </a>
             <button
               type="button"
               onClick={() => { setSshKeyOpen(true); setError(""); }}
@@ -1861,6 +1870,7 @@ function App() {
           )}
         </section>
 
+        <InfrastructureSection />
 
         <footer className="mt-6 flex flex-wrap items-center justify-between gap-3 px-1 text-[11px] text-slate-600">
           <span>kube-node-manager <span className="px-1.5">·</span> inventário persistido localmente</span>
@@ -1968,10 +1978,19 @@ function App() {
               <Field label="Porta">
                 <input type="number" min="1" max="65535" required value={projectForm.port} onChange={(event) => setProjectForm({ ...projectForm, port: event.target.value })} className="form-input" />
               </Field>
-              <Field label="Health check">
-                <input required value={projectForm.healthPath} onChange={(event) => setProjectForm({ ...projectForm, healthPath: event.target.value })} placeholder="/" className="form-input" />
+              <Field label="Sondas obrigatórias">
+                <div className="flex h-[42px] items-center gap-2 rounded-lg border border-slate-700 bg-slate-900/60 px-3 text-sm text-slate-200">
+                  <span className="font-mono">/health</span>
+                  <span className="text-slate-500">+</span>
+                  <span className="font-mono">/ready</span>
+                </div>
               </Field>
             </div>
+            <p className="text-xs text-slate-400">
+              Todo projeto precisa responder <span className="font-mono text-slate-200">/health</span> (liveness) e{" "}
+              <span className="font-mono text-slate-200">/ready</span> (readiness). O deploy só troca os pods antigos
+              depois que a versão nova responder 200 nas duas rotas.
+            </p>
             <Field label="Zona DNS" hint="Deixe vazio para detectar automaticamente quando o domínio é gerenciado pelo app.">
               <input value={projectForm.zone} onChange={(event) => setProjectForm({ ...projectForm, zone: event.target.value })} placeholder="hoda5.com" className="form-input" />
             </Field>

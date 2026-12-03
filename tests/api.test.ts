@@ -136,7 +136,7 @@ describe("createApiHandler", () => {
       manifestPath: "deploy/kubernetes.yaml",
       authMode: "none",
       port: 8080,
-      healthPath: "/",
+      healthPath: "/health",
     };
     const send = (method: string, path: string, body: unknown) =>
       handler(new Request(`http://localhost${path}`, {
@@ -1978,5 +1978,89 @@ describe("keycloak credentials", () => {
     const body = await response.json() as { error: string; recovery: string };
     expect(response.status).toBe(404);
     expect(body.recovery).toContain("preparação");
+  });
+});
+
+describe("infraestrutura da VPS e do cluster", () => {
+  const nodeSample = `HOST=vps1
+OS_NAME=Ubuntu 24.04.1 LTS
+KERNEL=6.8.0
+UPTIME_SECONDS=3600
+CORES=4
+LOAD=0.40|0.30|0.20
+CPU_USAGE=22
+MEMORY=8000|6000|0|0
+DISK_BEGIN
+/|/dev/sda1|40|60|100
+DISK_END
+PROC_BEGIN
+10|k3s-server|20.0|1024
+PROC_END
+SERVICES_BEGIN
+k3s
+SERVICES_END
+METRICS_DONE`;
+
+  const clusterSample = `NODES_BEGIN
+vps1|True|4|8000000Ki|4|7800000Ki
+NODES_END
+TOP_NODES_BEGIN
+vps1 500m 22% 2000Mi 25%
+TOP_NODES_END
+PODS_BEGIN
+net|manager-1|vps1|Running|0 |100m/128Mi |250m/256Mi 
+PODS_END
+TOP_PODS_BEGIN
+net manager-1 app 120m 300Mi
+TOP_PODS_END
+METRICS_DONE`;
+
+  async function fakeSnapshot() {
+    const { collectInfrastructure } = await import("../src/infrastructure.ts");
+    return collectInfrastructure([
+      { host: "vps1", user: "root", port: 22, role: "control-plane", dnsRole: "ns1", createdAt: "", updatedAt: "" },
+    ], {
+      now: () => new Date("2026-12-02T12:00:00.000Z"),
+      runRemote: async (_node, script) => (script.includes("TOP_NODES_BEGIN") ? clusterSample : nodeSample),
+    });
+  }
+
+  test("responde 409 com instrução quando não há nó cadastrado", async () => {
+    const handler = makeHandler(makeInventory());
+    const response = await handler(new Request("http://localhost/api/cluster/infrastructure"));
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      code: "NO_NODES",
+      recovery: expect.stringContaining("control plane"),
+    });
+  });
+
+  test("devolve o retrato da infraestrutura e reaproveita a leitura recente", async () => {
+    const inventory = makeInventory();
+    inventory.addNode({ host: "vps1", user: "root", port: 22, role: "control-plane" });
+    let calls = 0;
+    const snapshot = await fakeSnapshot();
+    const handler = createApiHandler(inventory, {
+      checkStatuses: async (nodes) => new Map(nodes.map((node) => [node.host, onlineStatus])),
+      inspectHostKey: async () => ({ trusted: true }),
+      collectInfrastructure: async () => {
+        calls += 1;
+        return snapshot;
+      },
+    });
+
+    const first = await handler(new Request("http://localhost/api/cluster/infrastructure"));
+    const second = await handler(new Request("http://localhost/api/cluster/infrastructure"));
+
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(calls).toBe(1);
+    expect(await first.json()).toMatchObject({
+      snapshot: {
+        totals: { nodes: 1, pods: 1, runningPods: 1, cpuCores: 4 },
+        coverage: { nodesRead: 1, metricsServer: true },
+      },
+    });
   });
 });

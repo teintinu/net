@@ -176,6 +176,9 @@ function buildDnsProjectSteps(
   const recordReady = project.id === "net" ? inputs.projectDnsStatus?.state === "in-sync" : authoritativeReady;
   const published = publication?.state === "published" &&
     Boolean(publication.httpsStatus && publication.httpsStatus !== "000");
+  const healthCheck = publication?.checks.find((check) => check.id === "health") ?? null;
+  const readyCheck = publication?.checks.find((check) => check.id === "ready") ?? null;
+  const probesReady = Boolean(healthCheck?.ok && readyCheck?.ok);
 
   const dsValues = [...(ns1Service?.dsRecords ?? []), ...(ns1Check?.dsRecords ?? [])]
     .filter((record) => record.zone === zone)
@@ -319,6 +322,18 @@ function buildDnsProjectSteps(
         : publication?.detail ?? "O app instala cert-manager/emissor, aplica o Ingress com TLS, implanta a aplicação e confirma o HTTPS automaticamente.",
       resolution: "Nada a fazer: o app emite o certificado, implanta a aplicação e testa o HTTPS. Se ficar pendente, a etapa de delegação acima ainda precisa ser concluída.",
     },
+    {
+      id: "health-ready",
+      title: "Sondas /health e /ready respondendo 200",
+      state: probesReady ? "validated" : publication ? "pending" : "blocked",
+      kind: "auto",
+      detail: probesReady
+        ? `/health (liveness) e /ready (readiness) respondem 200 em ${project.hostname}; o Ingress só encaminha tráfego para pods prontos.`
+        : healthCheck || readyCheck
+          ? `Ainda não confirmado: /health ${healthCheck?.detail ?? "sem resposta"}; /ready ${readyCheck?.detail ?? "sem resposta"}.`
+          : "As duas rotas são verificadas depois de cada deploy.",
+      resolution: `Todo projeto precisa expor /health e /ready. Nada a fazer no cluster: o app publica as duas rotas, verifica 200 nas duas e mantém a versão antiga no ar até a nova ficar pronta. Se persistir, confira os logs do pod e se a aplicação responde às duas rotas na porta configurada.`,
+    },
     ...(project.id === "net"
       ? [{
         id: "manager-auth",
@@ -389,6 +404,9 @@ function buildGenericSteps(
   const publication = (inputs.publications ?? []).find((candidate) => candidate.projectId === project.id) ?? null;
   const published = publication?.state === "published" &&
     Boolean(publication.httpsStatus && publication.httpsStatus !== "000");
+  const healthCheck = publication?.checks.find((check) => check.id === "health") ?? null;
+  const readyCheck = publication?.checks.find((check) => check.id === "ready") ?? null;
+  const probesReady = Boolean(healthCheck?.ok && readyCheck?.ok);
   return [
     {
       id: "nodes-ready",
@@ -409,6 +427,16 @@ function buildGenericSteps(
         ? `${project.hostname} responde HTTPS ${publication!.httpsStatus}.`
         : "A publicação acontece quando você clica em Preparar projeto, depois dos pré-requisitos de DNS.",
       resolution: "Clique em Preparar projeto: o app publica e verifica na hora. Nada é publicado sozinho, nem por merge na branch.",
+    },
+    {
+      id: "health-ready",
+      title: "Sondas /health e /ready respondendo 200",
+      state: probesReady ? "validated" : publication ? "pending" : "blocked",
+      kind: "auto",
+      detail: probesReady
+        ? `/health e /ready respondem 200 em ${project.hostname}.`
+        : "As duas rotas são verificadas depois de cada deploy.",
+      resolution: "O projeto precisa responder /health (liveness) e /ready (readiness). O app publica as rotas e mantém a versão antiga no ar até a nova ficar pronta.",
     },
   ];
 }

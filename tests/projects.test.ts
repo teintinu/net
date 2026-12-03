@@ -13,7 +13,7 @@ describe("projectStatusFromPublicationState", () => {
   });
 
   test("mostra em andamento enquanto a publicação converge", () => {
-    for (const state of ["waiting-dns", "waiting-registrar", "waiting-image", "deploying", "waiting-certificate"]) {
+    for (const state of ["waiting-dns", "waiting-registrar", "waiting-image", "deploying", "waiting-certificate", "waiting-health"]) {
       expect(projectStatusFromPublicationState(state)).toBe("preparing");
     }
   });
@@ -36,7 +36,7 @@ describe("validateProjectInput", () => {
     manifestPath: "deploy/kubernetes.yaml",
     authMode: "none",
     port: 8080,
-    healthPath: "/",
+    healthPath: "/health",
     zone: null,
   };
 
@@ -69,5 +69,12 @@ describe("validateProjectInput", () => {
       ProjectInputError,
     );
     expect(() => validateProjectInput({ ...base, zone: "teintinu.com" })).toThrow(ProjectInputError);
+  });
+
+  test("exige o contrato fixo de /health e /ready em todo projeto", () => {
+    for (const healthPath of ["/", "/ready", "/realms/master", "/health/live"]) {
+      expect(() => validateProjectInput({ ...base, healthPath })).toThrow(ProjectInputError);
+    }
+    expect(validateProjectInput({ ...base, healthPath: "/health" }).healthPath).toBe("/health");
   });
 });

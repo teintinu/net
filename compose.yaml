@@ -25,6 +25,12 @@ services:
     # Em Linux, defina DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) no .env.
     group_add:
       - "${DOCKER_GID:-0}"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:17777/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
     restart: unless-stopped
 
 volumes:

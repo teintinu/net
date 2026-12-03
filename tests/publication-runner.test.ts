@@ -200,7 +200,7 @@ DNS_HEALTH_DONE`, now),
       deployCertManager: async () => { deployments.push("cert-manager"); },
       deployKeycloakApp: async () => { deployments.push("keycloak"); },
       deployManagerApp: async () => { deployments.push("manager"); },
-      verifyDeployment: async () => ({ certificateReady: false, httpsStatus: null, ingressAddress: null }),
+      verifyDeployment: async () => ({ certificateReady: false, httpsStatus: null, ingressAddress: null, healthStatus: "503", readyStatus: "503" }),
     });
 
     const auth = publications.find((publication) => publication.projectId === "auth")!;
@@ -221,7 +221,7 @@ DNS_HEALTH_DONE`, now),
       deployCertManager: async () => { deployments.push("cert-manager"); },
       deployKeycloakApp: async () => { deployments.push("keycloak"); },
       deployManagerApp: async () => { deployments.push("manager"); },
-      verifyDeployment: async () => ({ certificateReady: true, httpsStatus: "200", ingressAddress: "203.0.113.11" }),
+      verifyDeployment: async () => ({ certificateReady: true, httpsStatus: "200", ingressAddress: "203.0.113.11", healthStatus: "200", readyStatus: "200" }),
     });
 
     expect(deployments).toContain("cert-manager");
@@ -231,6 +231,33 @@ DNS_HEALTH_DONE`, now),
     expect(auth.httpsStatus).toBe("200");
     expect(auth.checks.filter((check) => check.ok).length).toBeGreaterThan(5);
     expect(readDnsHealth(inv)?.zones).toHaveLength(2);
+  });
+
+  test("só publica quando /health e /ready respondem 200", async () => {
+    const inv = inventory();
+    const publications = await convergePublications(inv, {
+      now,
+      probeHealth: async () => parseDnsHealth(healthyOutput, now),
+      readWorkloads: async () => workloads,
+      reconcileDns: async () => ({ status: {} as never, changed: false, history: [] }),
+      deployCertManager: async () => {},
+      deployKeycloakApp: async () => {},
+      deployManagerApp: async () => {},
+      verifyDeployment: async () => ({
+        certificateReady: true,
+        httpsStatus: "200",
+        ingressAddress: "203.0.113.11",
+        healthStatus: "200",
+        readyStatus: "503",
+      }),
+    });
+
+    const auth = publications.find((publication) => publication.projectId === "auth")!;
+    expect(auth.state).toBe("waiting-health");
+    expect(auth.detail).toContain("/ready");
+    expect(auth.checks.find((check) => check.id === "health")?.ok).toBe(true);
+    expect(auth.checks.find((check) => check.id === "ready")?.ok).toBe(false);
+    expect(auth.nextAttemptAt).not.toBeNull();
   });
 
   test("reports waiting-image when the manager image is missing and retries later", async () => {
@@ -246,7 +273,7 @@ DNS_HEALTH_DONE`, now),
         error.code = "MANAGER_IMAGE_MISSING";
         throw error;
       },
-      verifyDeployment: async () => ({ certificateReady: false, httpsStatus: null, ingressAddress: null }),
+      verifyDeployment: async () => ({ certificateReady: false, httpsStatus: null, ingressAddress: null, healthStatus: "503", readyStatus: "503" }),
     });
 
     const net = publications.find((publication) => publication.projectId === "net")!;

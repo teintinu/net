@@ -1,6 +1,12 @@
 import { readFile } from "node:fs/promises";
 import { createApiHandler } from "./api.ts";
 import type { Inventory } from "./inventory.ts";
+import {
+  createHealthState,
+  healthResponse,
+  isHealthPath,
+  type HealthState,
+} from "./health.ts";
 import { applySecurityHeaders, createOidcAuth, oidcConfigFromEnv } from "./oidc.ts";
 import { detectRuntimeContext } from "./runtime-context.ts";
 
@@ -12,6 +18,7 @@ const publicFiles: Record<string, { path: string; type: string }> = {
 
 export function createServerHandler(
   inventory: Inventory,
+  health: HealthState = createHealthState(),
 ): (request: Request) => Promise<Response> {
   const api = createApiHandler(inventory);
   const auth = createOidcAuth(oidcConfigFromEnv());
@@ -20,6 +27,18 @@ export function createServerHandler(
     const https = auth?.config.publicUrl.startsWith("https://") === true ||
       request.headers.get("x-forwarded-proto") === "https";
     const secured = (response: Response) => applySecurityHeaders(response, { https });
+
+    // Sondas do Kubernetes e de monitoramento externo: nunca passam pelo login
+    // nem pelo redirecionamento HTTPS (o kubelet chama o pod em HTTP).
+    if (isHealthPath(url.pathname)) {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return secured(new Response("Método não permitido.", {
+          status: 405,
+          headers: { Allow: "GET, HEAD" },
+        }));
+      }
+      return secured(healthResponse(health, inventory, url.pathname));
+    }
 
     if (auth) {
       // O cookie de login é Secure: em HTTP o navegador o descarta e o retorno
@@ -101,7 +120,10 @@ export function createServerHandler(
   };
 }
 
-export function startServer(inventory: Inventory): ReturnType<typeof Bun.serve> {
+export function startServer(
+  inventory: Inventory,
+  health: HealthState = createHealthState(),
+): ReturnType<typeof Bun.serve> {
   const port = Number(process.env.PORT ?? "17777");
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error("PORT deve ser um inteiro entre 1 e 65535.");
@@ -110,7 +132,7 @@ export function startServer(inventory: Inventory): ReturnType<typeof Bun.serve> 
     // Padrão em loopback: o container define HOST=0.0.0.0 explicitamente no compose/Dockerfile.
     hostname: process.env.HOST ?? "127.0.0.1",
     port,
-    fetch: createServerHandler(inventory),
+    fetch: createServerHandler(inventory, health),
   });
 }
 

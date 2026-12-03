@@ -31,6 +31,7 @@ export type PublicationState =
   | "waiting-image"
   | "deploying"
   | "waiting-certificate"
+  | "waiting-health"
   | "published"
   | "failed";
 
@@ -496,7 +497,11 @@ export async function convergePublications(
 
     if (previous?.state === "published" && ingress && !keycloakConfig) {
       const verification = await verifyDeployment(controlPlane, context, () => {}, runRemote).catch(() => null);
-      if (verification?.certificateReady && verification.httpsStatus && verification.httpsStatus !== "000") {
+      if (
+        verification?.certificateReady &&
+        verification.httpsStatus && verification.httpsStatus !== "000" &&
+        verification.healthStatus === "200" && verification.readyStatus === "200"
+      ) {
         const authCheck = target.projectId === "net" && oidc
           ? await verifyManagerLogin("https://net.teintinu.com", fetchImpl)
           : null;
@@ -557,21 +562,30 @@ export async function convergePublications(
       const authCheck = target.projectId === "net" && oidc
         ? await verifyManagerLogin("https://net.teintinu.com", fetchImpl)
         : null;
+      const httpsReady = Boolean(verification.httpsStatus && verification.httpsStatus !== "000");
+      const probesReady = verification.healthStatus === "200" && verification.readyStatus === "200";
+      const published = verification.certificateReady && httpsReady && probesReady;
       results.push(savePublication(inventory, publications, {
         ...base,
         steps,
-        state: verification.certificateReady && verification.httpsStatus && verification.httpsStatus !== "000"
+        state: published
           ? "published"
-          : "waiting-certificate",
+          : verification.certificateReady && httpsReady
+            ? "waiting-health"
+            : "waiting-certificate",
         checks: authCheck
           ? [...markChecks(checks, verification), authCheck]
           : markChecks(checks, verification),
         certificateReady: verification.certificateReady,
         httpsStatus: verification.httpsStatus,
-        detail: verification.certificateReady
-          ? `${target.hostname} com certificado emitido; HTTPS ${verification.httpsStatus ?? "?"}.`
-          : `Aplicação aplicada; o certificado de ${target.hostname} ainda está pendente e o cert-manager continua tentando automaticamente.`,
-        nextAttemptAt: verification.certificateReady
+        detail: published
+          ? `${target.hostname} com certificado emitido, HTTPS ${verification.httpsStatus ?? "?"} e sondas /health e /ready em 200.`
+          : verification.certificateReady && httpsReady
+            ? `Aplicação e certificado de ${target.hostname} prontos, mas /health (${verification.healthStatus ?? "?"}) e /ready (${verification.readyStatus ?? "?"}) ainda não respondem 200. O app continua verificando; a versão anterior segue no ar.`
+            : verification.certificateReady
+              ? `Aplicação aplicada; o certificado de ${target.hostname} está pronto, mas o HTTPS ainda não respondeu. O app continua verificando.`
+              : `Aplicação aplicada; o certificado de ${target.hostname} ainda está pendente e o cert-manager continua tentando automaticamente.`,
+        nextAttemptAt: published
           ? null
           : new Date(now().getTime() + publicationIntervalMs).toISOString(),
       }));
@@ -712,7 +726,12 @@ async function verifyManagerLogin(publicUrl: string, fetchImpl: FetchLike): Prom
 
 function markChecks(
   checks: PublicationCheck[],
-  verification: { certificateReady: boolean; httpsStatus: string | null },
+  verification: {
+    certificateReady: boolean;
+    httpsStatus: string | null;
+    healthStatus?: string | null;
+    readyStatus?: string | null;
+  },
 ): PublicationCheck[] {
   return [
     ...checks,
@@ -727,6 +746,22 @@ function markChecks(
       label: "Resposta HTTPS",
       ok: Boolean(verification.httpsStatus && verification.httpsStatus !== "000"),
       detail: verification.httpsStatus ? `HTTPS respondeu ${verification.httpsStatus}.` : "Sem resposta HTTPS.",
+    },
+    {
+      id: "health",
+      label: "Liveness em /health",
+      ok: verification.healthStatus === "200",
+      detail: verification.healthStatus
+        ? `/health respondeu ${verification.healthStatus}.`
+        : "Sem resposta de /health.",
+    },
+    {
+      id: "ready",
+      label: "Readiness em /ready",
+      ok: verification.readyStatus === "200",
+      detail: verification.readyStatus
+        ? `/ready respondeu ${verification.readyStatus}.`
+        : "Sem resposta de /ready.",
     },
   ];
 }

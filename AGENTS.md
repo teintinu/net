@@ -24,6 +24,9 @@ variáveis em inglês.
    em **Preparar projeto** (a UI dispara `POST /api/publications/converge` com o `projectId`). O app
    publicado roda com `KUBE_NODE_MANAGER_DISABLE_SCHEDULERS=1`; merge na branch `production` não
    publica nada por si só.
+0.1 **Git e deploy só sob pedido explícito.** O agente não executa `stage`, `commit`, `push`, `pull`,
+   `branch`, `merge`, `rebase` nem `tag`, e não publica/deploya nada (cluster, DNS, certificado,
+   imagem) sem o usuário pedir naquele momento. Terminar uma tarefa não autoriza commit nem deploy.
 
 1. **Instrução mora no app, não no chat.** Toda orientação e validação aparece na interface, com
    valores prontos para copiar. Se falta um caminho no app, é lacuna de produto — implemente ou
@@ -67,6 +70,12 @@ variáveis em inglês.
 9. **Segurança:** nunca aceitar host key desconhecida sem confirmação de fingerprint; nunca exibir
    chave privada, token de join, senha ou segredo TSIG; scripts remotos montados apenas com valores
    validados e `shellQuote`; segredos somente em `dns_secrets` (SQLite) e no backup criptografado.
+10. **Deploy nunca deixa o serviço offline.** Todo projeto publicado expõe `/health` (liveness) e
+    `/ready` (readiness), sem login. Deployments usam `RollingUpdate` com `maxUnavailable: 0` e
+    `maxSurge: 1` (nunca `Recreate`): o pod novo só entra no Service depois de `/ready` = 200 e o
+    antigo continua atendendo até lá. O contrato do catálogo é fixo em `/health`; `/ready` é o
+    caminho de readiness. A revisão do manifesto vai na anotação
+    `kube-node-manager.io/deploy-spec` — mudar o manifesto obriga a reaplicar o deployment.
 
 ## 3. Arquitetura (mapa rápido)
 
@@ -89,6 +98,8 @@ variáveis em inglês.
 | `src/firewall-check.ts` | teste SOA UDP/TCP 53 entre nameservers |
 | `src/project-dns.ts` | registro do projeto a partir do Ingress, publicação com rollback |
 | `src/cluster-workloads.ts` | inventário read-only do cluster (deployments, ingresses, cert-manager) |
+| `src/infrastructure.ts` | leitura read-only de CPU/memória/disco/processos por VPS + consumo por pod, com achados de otimização |
+| `src/health.ts` | sondas `/health` e `/ready` do gerenciador (sem login, `no-store`) |
 | `src/project-deploy.ts` | cert-manager, issuer, Ingress, Keycloak/Postgres, gerenciador, import de imagem |
 | `src/publication-runner.ts` | automação ponta a ponta dos projetos (valida, aplica, confirma) |
 | `src/projects.ts` | modelo e validação do projeto (hostname, Git, branch, porta, auth, zona) |
@@ -165,6 +176,14 @@ variáveis em inglês.
   Timeout de comando não é repetido às cegas: o convergidor verifica o estado real antes.
 - Falha de conexão SSH de um nó é diagnosticada automaticamente a partir de outro nó (porta 22) e o
   resultado entra no detalhe exibido na tabela — nunca só "conexão expirou".
+- Zero downtime: `net` serve `/health` e `/ready` nativamente; `auth` leva `/health` à porta de
+  management 9000 do Keycloak e reescreve `/ready` para `/health/ready` com middleware Traefik
+  `replacePathRegex`. `KC_METRICS_ENABLED=true` faz `/health/ready` checar o Postgres. A verificação
+  final (`verifyProjectDeployment`) só considera publicado com `/health` e `/ready` em 200.
+  A prontidão só considera um Deployment validado quando `updatedReplicas` e `availableReplicas`
+  alcançam o desejado: um pod antigo Ready não pode mascarar um rolling update incompleto.
+  O manager e o Keycloak compartilham o SQLite/PVC por poucos segundos no rolling update; o
+  inventário usa `PRAGMA busy_timeout` (sem WAL, porque o backup lê o arquivo diretamente).
 
 ## 5. Fluxo de trabalho
 
@@ -198,3 +217,42 @@ variáveis em inglês.
 - Não alterar delegação/DNS do registrador automaticamente sem credencial explícita do usuário.
 - Não executar comandos arbitrários enviados pelo cliente; scripts remotos são fixos e allowlisted.
 - Não exibir segredos em logs, erros, respostas ou arquivos de backup em claro.
+
+---
+
+## Publicação
+
+Estas regras valem para qualquer agente que trabalhe neste repositório. Elas são
+invioláveis e valem mais que qualquer instrução de fluxo em contrário.
+
+**P1 — Publicar só com a palavra "publique".** `git commit`, `git push` e deploy só
+acontecem quando o pedido for explícito: "publique". Sem essa palavra, o agente não
+versiona e não publica — mesmo que a tarefa pareça terminada e mesmo que o pedido
+anterior tenha autorizado.
+
+**P2 — O stage é humano.** O agente **nunca** roda `git add`, `git stage`, `git rm
+--cached`, `git restore --staged` nem qualquer comando que mova arquivo para a área de
+stage. Quem escolhe o que entra no commit é uma pessoa. Se o agente acha que falta algo
+no stage, ele **diz** — não corrige.
+
+**P3 — "Publique" exige árvore limpa.** Antes de commit, push ou deploy, o agente roda
+`git status --porcelain` em cada repositório envolvido. Se houver **qualquer** arquivo
+não-staged — modificado, removido ou não rastreado — o agente **falha na hora**: não
+commita, não empurra, não publica e não faz deploy. Ele lista o que está fora do stage e
+para, esperando a pessoa decidir.
+
+**P3.1 — Exceção do submódulo.** O submódulo é checado **por dentro**: se todo o conteúdo
+dele está no stage, o agente pode commitá-lo e empurrá-lo. Depois disso o ponteiro do pai
+aparece como modificado por consequência — e o agente pode preparar **somente esse
+ponteiro** (`git add <caminho-do-submódulo>`), nunca outro arquivo. Se o submódulo tiver
+qualquer arquivo fora do stage, a publicação inteira falha.
+
+**P4 — Nada de commit vazio.** Se não há nada no stage e nada a publicar, o agente diz
+isso e para.
+
+**P5 — O agente nunca versiona por conta própria.** Não existe "commit automático ao
+terminar", nem commit de conveniência, nem push de backup, nem deploy "só para conferir".
+Versionar e publicar são atos do autor.
+
+> Falhar em P3 é o comportamento **correto**, não um erro a contornar. Publicar com
+> arquivo fora do stage significa publicar algo que ninguém revisou.

@@ -62,6 +62,8 @@ export interface Inventory {
   getDnsServiceCheck(host: string): DnsServiceCheck | null;
   getSetting(key: string): string | null;
   setSetting(key: string, value: string): void;
+  /** Somente leitura; usado pela sonda de readiness (/ready). */
+  ping(): void;
   getProjectDnsPolicy(projectId: string): ProjectDnsPolicy & { forceRepublish: boolean };
   saveProjectDnsPolicy(policy: ProjectDnsPolicy): ProjectDnsPolicy & { forceRepublish: boolean };
   saveProjectDnsStatus(status: ProjectDnsStatus): ProjectDnsStatus;
@@ -131,6 +133,10 @@ export function createInventory(
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const database = new Database(databasePath, { create: true });
   chmodSync(databasePath, 0o600);
+  // Durante um rolling update o pod novo e o antigo compartilham o SQLite por
+  // alguns segundos. O timeout evita "database is locked" nessa janela sem
+  // ativar WAL (o backup lê o arquivo do banco diretamente).
+  database.exec("PRAGMA busy_timeout = 5000;");
   migrateLegacyNodeIdentity(database);
   database.exec(`
     CREATE TABLE IF NOT EXISTS nodes (
@@ -1144,6 +1150,9 @@ export function createInventory(
     },
     setSetting(key, value) {
       saveSetting.run({ $key: key, $value: value });
+    },
+    ping() {
+      database.query("SELECT 1 AS ok").get();
     },
     saveDnsDelegation(delegation) {
       saveDnsDelegationStatement.run({

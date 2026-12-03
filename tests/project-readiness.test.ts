@@ -169,9 +169,13 @@ const publishedPublication = (projectId: "auth" | "net") => ({
   projectId,
   hostname: projectId === "auth" ? "auth.hoda5.com" : "net.teintinu.com",
   state: "published" as const,
-  checks: projectId === "net"
-    ? [{ id: "manager-auth", label: "Login obrigatório no gerenciador", ok: true, detail: "API responde 401." }]
-    : [],
+  checks: [
+    ...(projectId === "net"
+      ? [{ id: "manager-auth", label: "Login obrigatório no gerenciador", ok: true, detail: "API responde 401." }]
+      : []),
+    { id: "health", label: "Liveness em /health", ok: true, detail: "/health respondeu 200." },
+    { id: "ready", label: "Readiness em /ready", ok: true, detail: "/ready respondeu 200." },
+  ],
   steps: [],
   detail: "publicado",
   certificateReady: true,
@@ -269,6 +273,7 @@ describe("assessProjectReadiness", () => {
       "delegation-ns",
       "dnssec-ds",
       "published",
+      "health-ready",
       "keycloak-security",
       "keycloak-smtp",
     ]);
@@ -296,6 +301,7 @@ describe("assessProjectReadiness", () => {
       "delegation-ns",
       "dnssec-ds",
       "published",
+      "health-ready",
       "manager-auth",
     ]);
     expect(requirement(readiness, "manager-auth").state).toBe("pending");
@@ -323,6 +329,7 @@ describe("assessProjectReadiness", () => {
       "delegation-ns",
       "dnssec-ds",
       "published",
+      "health-ready",
       "manager-auth",
     ]) {
       expect(requirement(readiness, id).state).toBe("validated");
@@ -432,3 +439,4 @@ describe("etapas manuais separadas", () => {
     expect(requirement(readiness, "published").state).toBe("blocked");
   });
 });
+

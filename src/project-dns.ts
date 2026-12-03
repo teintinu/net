@@ -8,6 +8,7 @@ import {
   replaceDnsRecords,
   setSoaSerial,
   type DnsZoneFile,
+  type DnsZoneRecord,
   type ManagedDnsZoneName,
 } from "./dns-zones.ts";
 import { dnsZoneDirectory, readZoneSerials } from "./dns-service.ts";
@@ -61,6 +62,27 @@ export const projectDnsTargets: readonly ProjectDnsTarget[] = [
   { projectId: "net", hostname: "net.teintinu.com", zone: "teintinu.com" },
   { projectId: "auth", hostname: "auth.hoda5.com", zone: "hoda5.com" },
 ];
+
+/**
+ * Projetos cujo DNS o app mantém: os dois fixos mais qualquer projeto do catálogo
+ * que declare uma zona gerenciada. Assim, cadastrar um projeto já cria o registro,
+ * e um nó novo entra nos endereços automaticamente na próxima reconciliação.
+ */
+export function resolveProjectDnsTargets(inventory: Inventory): readonly ProjectDnsTarget[] {
+  const targets: ProjectDnsTarget[] = [...projectDnsTargets];
+  for (const project of inventory.listProjects()) {
+    const zone = project.zone;
+    if (!zone || !(managedDnsZones as readonly string[]).includes(zone)) continue;
+    if (targets.some((target) => target.projectId === project.id)) continue;
+    if (!project.hostname.endsWith(`.${zone}`)) continue;
+    targets.push({
+      projectId: project.id,
+      hostname: project.hostname,
+      zone: zone as ManagedDnsZoneName,
+    });
+  }
+  return targets;
+}
 
 export class ProjectDnsError extends Error {
   code: string;
@@ -243,6 +265,81 @@ export interface ReconcileOptions {
  * publica nos dois nameservers (com validação) e preserva o registro se o projeto
  * desaparecer (estado "orphan"), nunca removendo DNS automaticamente.
  */
+/** Lê o arquivo de zona publicado no primário (fonte da verdade dos registros). */
+export async function readPublishedZone(
+  primary: ManagedNode,
+  zone: ManagedDnsZoneName,
+  runRemote: RemoteRunner,
+): Promise<string | null> {
+  const script = `set -eu
+f="${dnsZoneDirectory}/db.${zone}"
+if [ ! -f "$f" ]; then echo "ZONE_FILE_MISSING"; exit 0; fi
+echo "ZONE_BEGIN"
+cat "$f"
+echo "ZONE_END"`;
+  const output = await runRemote(primary, script, 20_000);
+  if (output.includes("ZONE_FILE_MISSING")) return null;
+  const begin = output.indexOf("ZONE_BEGIN");
+  const end = output.indexOf("ZONE_END");
+  if (begin < 0 || end <= begin) return null;
+  return output.slice(begin + "ZONE_BEGIN".length, end).replace(/^\r?\n/, "");
+}
+
+/**
+ * Incorpora à cópia local os registros que existem na zona publicada e não existem
+ * nela. Sem isso, publicar a cópia local apagaria registros criados fora do app —
+ * exatamente o risco do `ecovila`. Nunca remove nada: só acrescenta.
+ */
+export function mergeForeignRecords(
+  zone: ManagedDnsZoneName,
+  localContents: string,
+  publishedContents: string,
+): { contents: string; added: string[] } {
+  const local = parseDnsZone(zone, localContents);
+  const published = parseDnsZone(zone, publishedContents);
+  const keyOf = (record: DnsZoneRecord): string => `${record.name}|${record.type}|${record.data}`;
+  const known = new Set(local.records.map(keyOf));
+  const missing = published.records.filter(
+    (record) => record.type !== "SOA" && !known.has(keyOf(record)),
+  );
+  if (missing.length === 0) return { contents: localContents, added: [] };
+  const merged = renderDnsZone(
+    zone,
+    [...local.records, ...missing],
+    { defaultTtl: local.defaultTtl },
+  );
+  parseDnsZone(zone, merged);
+  return { contents: merged, added: missing.map(keyOf) };
+}
+
+/**
+ * Alinha a cópia local da zona com o que está publicado no primário.
+ *
+ * A cópia local pode não conhecer registros criados fora do app (foi o caso do
+ * `ecovila`). Publicar a cópia local sem isso apagaria esses registros. A função
+ * só acrescenta: nunca remove.
+ */
+export async function syncZoneWithPrimary(
+  inventory: Inventory,
+  zone: ManagedDnsZoneName,
+  nodes: ManagedNode[],
+  runRemote: RemoteRunner,
+  now: () => Date,
+): Promise<DnsZoneFile | null> {
+  const current = inventory.getDnsZoneFile(zone);
+  if (!current) return null;
+  const primary = nodes.find((node) => node.dnsRole === "ns1");
+  if (!primary) return current;
+  const live = await readPublishedZone(primary, zone, runRemote).catch(() => null);
+  if (!live) return current;
+  const merged = mergeForeignRecords(zone, current.contents, live);
+  if (merged.added.length === 0) return current;
+  console.warn(
+    `Zona ${zone}: ${merged.added.length} registro(s) existentes só no servidor foram incorporados à cópia local (${merged.added.join(", ")}).`,
+  );
+  return inventory.saveDnsZoneContents(zone, merged.contents, now().toISOString());
+}
+
 export async function reconcileProjectDns(
   options: ReconcileOptions,
 ): Promise<ProjectDnsReconcileResult> {
@@ -250,10 +347,14 @@ export async function reconcileProjectDns(
   const target = options.target ?? projectDnsTargets[0]!;
   const now = options.now ?? (() => new Date());
   const checkedAt = now().toISOString();
+  const syncRemote = options.runRemote ?? runRemoteScript;
   const nodes = inventory.listNodes();
   const policy = inventory.getProjectDnsPolicy(target.projectId);
-  const zoneFile = inventory.getDnsZoneFile(target.zone);
+  let zoneFile = inventory.getDnsZoneFile(target.zone);
   const history = inventory.listProjectDnsHistory(target.projectId);
+
+  // Alinha a cópia local com a zona publicada antes de qualquer decisão.
+  zoneFile = await syncZoneWithPrimary(inventory, target.zone, nodes, syncRemote, now);
 
   const baseStatus: ProjectDnsStatus = {
     projectId: target.projectId,

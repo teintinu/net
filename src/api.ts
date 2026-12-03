@@ -15,6 +15,7 @@ import {
   ProjectInputError,
   defaultBranch,
   defaultManifestPath,
+  healthCheckPath,
   projectStatusFromPublicationState,
   type ProjectInput,
 } from "./projects.ts";
@@ -66,13 +67,14 @@ import {
   type DnsFirewallCheck,
 } from "./firewall-check.ts";
 import {
-  projectDnsTargets,
+  resolveProjectDnsTargets,
   ProjectDnsError,
   reconcileProjectDns,
   type ProjectDnsPolicy,
 } from "./project-dns.ts";
 import { ensureBaseZones } from "./dns-bootstrap.ts";
 import { ClusterWorkloadsError, readClusterWorkloads } from "./cluster-workloads.ts";
+import { collectInfrastructure, type InfrastructureSnapshot } from "./infrastructure.ts";
 import {
   ensureClusterEndpointRecord,
   readClusterEndpointStatus,
@@ -155,6 +157,7 @@ interface ApiDependencies {
   buildManagerImage?: typeof buildManagerImage;
   managerImageConfig?: ManagerImageConfig | null;
   managerImageCapability?: ManagerImageCapability;
+  collectInfrastructure?: typeof collectInfrastructure;
 }
 
 interface OperationStep {
@@ -232,6 +235,29 @@ export function createApiHandler(
     ? dependencies.managerImageConfig
     : resolveManagerImageConfig();
   const managerImageStatus = dependencies.managerImageCapability ?? managerImageCapability(managerImageConfig);
+  const readInfrastructure = dependencies.collectInfrastructure ?? collectInfrastructure;
+  // A tela atualiza a cada 30 s e cada requisição custa um SSH por nó. Uma
+  // janela curta evita repetir a leitura quando duas abas ou um refresh
+  // manual chegam quase juntos, sem esconder mudanças por muito tempo.
+  let infrastructureCache: { snapshot: InfrastructureSnapshot; expiresAt: number } | null = null;
+  let infrastructureInFlight: Promise<InfrastructureSnapshot> | null = null;
+  const infrastructureCacheMs = 15_000;
+  const infrastructureSnapshot = async (): Promise<InfrastructureSnapshot> => {
+    if (infrastructureCache && infrastructureCache.expiresAt > Date.now()) {
+      return infrastructureCache.snapshot;
+    }
+    if (infrastructureInFlight) return infrastructureInFlight;
+    const nodes = inventory.listNodes();
+    infrastructureInFlight = readInfrastructure(nodes)
+      .then((snapshot) => {
+        infrastructureCache = { snapshot, expiresAt: Date.now() + infrastructureCacheMs };
+        return snapshot;
+      })
+      .finally(() => {
+        infrastructureInFlight = null;
+      });
+    return infrastructureInFlight;
+  };
   let managerImageRun: Promise<void> | null = null;
   const createBackup = dependencies.exportBackup ?? exportEncryptedBackup;
   const operations = new Map<string, ApiOperation>();
@@ -410,8 +436,14 @@ export function createApiHandler(
 
     if (request.method !== "GET") {
       const origin = request.headers.get("origin");
-      if (origin && origin !== url.origin) {
-        return json({ error: "Origem não autorizada." }, 403);
+      if (origin && origin !== effectiveOrigin(request, url)) {
+        return json(
+          {
+            error: "Origem não autorizada.",
+            recovery: "Recarregue o painel pelo endereço público. O aplicativo compara a origem do navegador com o host da requisição.",
+          },
+          403,
+        );
       }
     }
 
@@ -449,6 +481,18 @@ export function createApiHandler(
         });
       }
 
+      if (url.pathname === "/api/cluster/infrastructure" && request.method === "GET") {
+        if (inventory.listNodes().length === 0) {
+          return json({
+            code: "NO_NODES",
+            error: "Nenhum nó cadastrado para medir.",
+            recovery: "Adicione o control plane do cluster na tabela de nós; a leitura de CPU, memória, disco e pods é feita por SSH e pelo kubectl nele.",
+          }, 409);
+        }
+        const snapshot = await infrastructureSnapshot();
+        return json({ snapshot });
+      }
+
       if (url.pathname === "/api/cluster/workloads" && request.method === "GET") {
         const controlPlane = inventory.listNodes().find((node) => node.role === "control-plane");
         if (!controlPlane) {
@@ -458,7 +502,7 @@ export function createApiHandler(
           const workloads = await readClusterWorkloads(controlPlane);
           return json({
             workloads,
-            hosts: projectDnsTargets.map((target) => {
+            hosts: resolveProjectDnsTargets(inventory).map((target) => {
               const ingress = workloads.ingresses.find((candidate) => candidate.hosts.includes(target.hostname));
               return {
                 projectId: target.projectId,
@@ -1847,6 +1891,26 @@ function recordType(value: unknown): DnsRecordType | null {
   return (dnsRecordTypes as readonly string[]).includes(upper) ? upper as DnsRecordType : null;
 }
 
+/**
+ * Origem efetiva da requisição.
+ *
+ * Atrás do Traefik o TLS termina no proxy e o pod recebe HTTP, então
+ * `new URL(request.url).origin` daria `http://…` enquanto o navegador envia
+ * `Origin: https://…`. O cabeçalho `x-forwarded-proto` corrige a comparação.
+ * Sem isso, todo POST/PUT/DELETE pelo hostname público era recusado.
+ */
+export function effectiveOrigin(request: Request, url: URL): string {
+  const forwarded = request.headers.get("x-forwarded-proto")
+    ?.split(",")[0]
+    ?.trim()
+    .toLowerCase();
+  const scheme = forwarded === "https" || forwarded === "http"
+    ? forwarded
+    : url.protocol.replace(":", "");
+  const host = request.headers.get("host") ?? url.host;
+  return `${scheme}://${host}`;
+}
+
 const defaultAllowedHosts = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
 function isAllowedHost(header: string | null): boolean {
@@ -1877,7 +1941,7 @@ function parseProjectInput(body: Record<string, unknown>): ProjectInput {
     manifestPath: text("manifestPath") || defaultManifestPath,
     authMode: (text("authMode") || "none") as ProjectInput["authMode"],
     port,
-    healthPath: text("healthPath") || "/",
+    healthPath: text("healthPath") || healthCheckPath,
     zone: text("zone") || null,
   };
 }

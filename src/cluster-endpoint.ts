@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import type { Inventory } from "./inventory.ts";
 import type { ManagedNode } from "./node.ts";
 import { runRemoteScript, type RemoteRunner } from "./remote.ts";
@@ -11,7 +12,7 @@ import {
   type ManagedDnsZoneName,
 } from "./dns-zones.ts";
 import { readZoneSerials } from "./dns-service.ts";
-import { publishZoneToNameservers } from "./project-dns.ts";
+import { publishZoneToNameservers, syncZoneWithPrimary } from "./project-dns.ts";
 
 /** Zona onde vive o endpoint do cluster (k8s.hoda5.com). */
 export const clusterEndpointZone: ManagedDnsZoneName = "hoda5.com";
@@ -41,6 +42,116 @@ export interface EnsureEndpointResult {
  * apontando para o IPv4 público atual do control plane, e republica a zona.
  * Isso é configurado junto com a preparação dos nós e NÃO depende de nenhum projeto.
  */
+export interface EnsureHostnameRecordOptions {
+  zone: ManagedDnsZoneName;
+  hostname: string;
+  addresses: string[];
+  runRemote?: RemoteRunner;
+  now?: () => Date;
+  publish?: boolean;
+}
+
+/**
+ * Garante um registro A na zona indicada, com o serial sempre crescendo e a
+ * zona publicada nos dois nameservers. Usado pelo endpoint do cluster.
+ */
+export async function ensureHostnameRecord(
+  inventory: Inventory,
+  options: EnsureHostnameRecordOptions,
+): Promise<EnsureEndpointResult> {
+  const now = options.now ?? (() => new Date());
+  const runRemote = options.runRemote ?? runRemoteScript;
+  const zoneFile = inventory.getDnsZoneFile(options.zone);
+  if (!zoneFile) {
+    throw new Error(`A zona ${options.zone} ainda não existe no inventário.`);
+  }
+  // Nunca publicar a cópia local sem antes incorporar o que existe no primário.
+  const synced = await syncZoneWithPrimary(
+    inventory,
+    options.zone,
+    inventory.listNodes(),
+    runRemote,
+    now,
+  ) ?? zoneFile;
+  if (synced !== zoneFile) {
+    inventory.saveDnsZoneContents(options.zone, synced.contents, now().toISOString());
+  }
+  const addresses = [...new Set(options.addresses)].filter((address) => isIP(address) === 4).sort();
+  if (addresses.length === 0) {
+    throw new Error(`Nenhum IPv4 disponível para o registro ${options.hostname}.`);
+  }
+
+  const parsed = parseDnsZone(options.zone, synced.contents);
+  const current = parsed.records
+    .filter((record) => record.name === options.hostname && record.type === "A")
+    .map((record) => record.data)
+    .sort();
+  const same = current.length === addresses.length && current.every((address, index) => address === addresses[index]);
+  if (same) {
+    return {
+      created: false,
+      published: false,
+      addresses,
+      detail: `${options.hostname} já aponta para ${addresses.join(", ")} na zona ${options.zone}.`,
+    };
+  }
+
+  const primary = inventory.listNodes().find((node) => node.dnsRole === "ns1");
+  const secondary = inventory.listNodes().find((node) => node.dnsRole === "ns2");
+  const remoteSerials = primary ? await readZoneSerials(primary, [options.zone], runRemote) : new Map();
+  const serial = Math.max(parsed.summary.soa.serial, remoteSerials.get(options.zone) ?? 0) + 1;
+  const records = setSoaSerial(
+    options.zone,
+    replaceDnsRecords(options.zone, parsed.records, options.hostname, "A", addresses),
+    serial,
+  );
+  const contents = renderDnsZone(options.zone, records, { defaultTtl: parsed.defaultTtl });
+  parseDnsZone(options.zone, contents);
+
+  if (options.publish === false) {
+    inventory.saveDnsZoneContents(options.zone, contents, now().toISOString());
+    return {
+      created: true,
+      published: false,
+      addresses,
+      detail: `${options.hostname} atualizado na cópia local; publicação pendente.`,
+    };
+  }
+  if (!primary || !secondary) {
+    inventory.saveDnsZoneContents(options.zone, contents, now().toISOString());
+    return {
+      created: true,
+      published: false,
+      addresses,
+      detail: `${options.hostname} atualizado na cópia local; faltam os papéis NS1/NS2 para publicar.`,
+    };
+  }
+
+  await publishZoneToNameservers({
+    primary,
+    secondary,
+    zone: options.zone,
+    previousContents: synced.contents,
+    nextContents: contents,
+    expectedSerial: serial,
+    recordName: options.hostname,
+    expectedAddresses: addresses,
+    runRemote,
+  });
+  inventory.saveDnsZoneContents(options.zone, contents, now().toISOString());
+  return {
+    created: true,
+    published: true,
+    addresses,
+    detail: `${options.hostname} aponta para ${addresses.join(", ")} e foi publicado nos dois nameservers (serial ${serial}).`,
+  };
+}
+
+/**
+ * Garante o registro do endpoint do cluster (`k8s.hoda5.com`) na zona hoda5.com,
+ * apontando para o IPv4 público atual do control plane, e republica a zona.
+ * Isso é configurado junto com a preparação dos nós e NÃO depende de nenhum projeto.
+ */
 export async function ensureClusterEndpointRecord(
   inventory: Inventory,
   options: {
@@ -50,14 +161,9 @@ export async function ensureClusterEndpointRecord(
   } = {},
 ): Promise<EnsureEndpointResult> {
   const now = options.now ?? (() => new Date());
-  const runRemote = options.runRemote ?? runRemoteScript;
   const controlPlane = inventory.listNodes().find((node) => node.role === "control-plane");
   if (!controlPlane) {
     throw new Error("Nenhum control plane cadastrado para apontar o endpoint do cluster.");
-  }
-  const zoneFile = inventory.getDnsZoneFile(clusterEndpointZone);
-  if (!zoneFile) {
-    throw new Error(`A zona ${clusterEndpointZone} ainda não existe no inventário.`);
   }
   const addresses = [controlPlane.systemInfo?.publicIpv4].filter(
     (address): address is string => Boolean(address),
@@ -65,72 +171,14 @@ export async function ensureClusterEndpointRecord(
   if (addresses.length === 0) {
     throw new Error("O IPv4 público do control plane ainda não foi observado.");
   }
-
-  const parsed = parseDnsZone(clusterEndpointZone, zoneFile.contents);
-  const current = parsed.records
-    .filter((record) => record.name === clusterEndpointHostname && record.type === "A")
-    .map((record) => record.data)
-    .sort();
-  const desired = [...addresses].sort();
-  const same = current.length === desired.length && current.every((address, index) => address === desired[index]);
-  if (same) {
-    return {
-      created: false,
-      published: false,
-      addresses: desired,
-      detail: `${clusterEndpointHostname} já aponta para ${desired.join(", ")} na zona ${clusterEndpointZone}.`,
-    };
-  }
-
-  const primary = inventory.listNodes().find((node) => node.dnsRole === "ns1");
-  const secondary = inventory.listNodes().find((node) => node.dnsRole === "ns2");
-  const remoteSerials = primary ? await readZoneSerials(primary, [clusterEndpointZone], runRemote) : new Map();
-  const serial = Math.max(parsed.summary.soa.serial, remoteSerials.get(clusterEndpointZone) ?? 0) + 1;
-  const records = setSoaSerial(
-    clusterEndpointZone,
-    replaceDnsRecords(clusterEndpointZone, parsed.records, clusterEndpointHostname, "A", desired),
-    serial,
-  );
-  const contents = renderDnsZone(clusterEndpointZone, records, { defaultTtl: parsed.defaultTtl });
-  parseDnsZone(clusterEndpointZone, contents);
-
-  if (options.publish === false) {
-    inventory.saveDnsZoneContents(clusterEndpointZone, contents, now().toISOString());
-    return {
-      created: true,
-      published: false,
-      addresses: desired,
-      detail: `${clusterEndpointHostname} atualizado na cópia local; publicação pendente.`,
-    };
-  }
-  if (!primary || !secondary) {
-    inventory.saveDnsZoneContents(clusterEndpointZone, contents, now().toISOString());
-    return {
-      created: true,
-      published: false,
-      addresses: desired,
-      detail: `${clusterEndpointHostname} atualizado na cópia local; faltam os papéis NS1/NS2 para publicar.`,
-    };
-  }
-
-  await publishZoneToNameservers({
-    primary,
-    secondary,
+  return ensureHostnameRecord(inventory, {
     zone: clusterEndpointZone,
-    previousContents: zoneFile.contents,
-    nextContents: contents,
-    expectedSerial: serial,
-    recordName: clusterEndpointHostname,
-    expectedAddresses: desired,
-    runRemote,
+    hostname: clusterEndpointHostname,
+    addresses,
+    runRemote: options.runRemote,
+    now,
+    publish: options.publish,
   });
-  inventory.saveDnsZoneContents(clusterEndpointZone, contents, now().toISOString());
-  return {
-    created: true,
-    published: true,
-    addresses: desired,
-    detail: `${clusterEndpointHostname} aponta para ${desired.join(", ")} e foi publicado nos dois nameservers (serial ${serial}).`,
-  };
 }
 
 /** Consulta pública do endpoint e escolha da URL usada para ingressar workers. */

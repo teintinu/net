@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createServerHandler } from "../src/server.ts";
+import { createHealthState } from "../src/health.ts";
 import type { Inventory } from "../src/inventory.ts";
 import { createMockInventory } from "./mock-inventory.ts";
 
@@ -79,6 +80,74 @@ describe("createServerHandler", () => {
       expect(secure.status).toBe(302);
       expect(secure.headers.get("location")).toContain("https://auth.hoda5.com/");
       expect(secure.headers.get("set-cookie")).toContain("Secure");
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+});
+
+describe("sondas /health e /ready", () => {
+  test("responde as duas rotas sem login e sem cache", async () => {
+    const handler = createServerHandler(emptyInventory());
+
+    const health = await handler(new Request("http://localhost/health"));
+    expect(health.status).toBe(200);
+    expect(health.headers.get("cache-control")).toBe("no-store");
+    expect(await health.json()).toMatchObject({ status: "ok" });
+
+    const ready = await handler(new Request("http://localhost/ready"));
+    expect(ready.status).toBe(200);
+    expect(await ready.json()).toMatchObject({
+      status: "ready",
+      checks: [{ name: "database", ok: true }, { name: "web", ok: true }],
+    });
+  });
+
+  test("responde 503 em /ready quando o inventário não está acessível", async () => {
+    const inventory = emptyInventory();
+    inventory.ping = () => {
+      throw new Error("database is locked");
+    };
+    const handler = createServerHandler(inventory);
+    const ready = await handler(new Request("http://localhost/ready"));
+    expect(ready.status).toBe(503);
+    const body = await ready.json() as { status: string; checks: Array<{ name: string; ok: boolean }> };
+    expect(body.status).toBe("not-ready");
+    expect(body.checks.find((check) => check.name === "database")).toMatchObject({ ok: false });
+    // Liveness continua 200: o pod não deve ser reiniciado, só retirado do balanceamento.
+    expect((await handler(new Request("http://localhost/health"))).status).toBe(200);
+  });
+
+  test("responde 503 em /ready durante o encerramento gracioso", async () => {
+    const health = createHealthState();
+    const handler = createServerHandler(emptyInventory(), health);
+    expect((await handler(new Request("http://localhost/ready"))).status).toBe(200);
+    health.draining = true;
+    const ready = await handler(new Request("http://localhost/ready"));
+    expect(ready.status).toBe(503);
+    expect((await handler(new Request("http://localhost/health"))).status).toBe(200);
+  });
+
+  test("as sondas não passam pelo login nem pelo redirecionamento HTTPS", async () => {
+    const oidcEnv: Record<string, string> = {
+      KUBE_NODE_MANAGER_OIDC_ISSUER: "https://auth.hoda5.com/realms/master",
+      KUBE_NODE_MANAGER_OIDC_CLIENT_ID: "net-teintinu-manager",
+      KUBE_NODE_MANAGER_OIDC_CLIENT_SECRET: "client-secret",
+      KUBE_NODE_MANAGER_OIDC_PUBLIC_URL: "https://net.teintinu.com",
+      KUBE_NODE_MANAGER_OIDC_SESSION_SECRET: "session-secret",
+      KUBE_NODE_MANAGER_OIDC_ALLOWED_EMAILS: "josefernandotolentino@gmail.com",
+    };
+    const previous = Object.fromEntries(Object.keys(oidcEnv).map((key) => [key, process.env[key]]));
+    try {
+      Object.assign(process.env, oidcEnv);
+      const handler = createServerHandler(emptyInventory());
+      const health = await handler(new Request("http://net.teintinu.com/health"));
+      expect(health.status).toBe(200);
+      const ready = await handler(new Request("http://net.teintinu.com/ready"));
+      expect(ready.status).toBe(200);
     } finally {
       for (const [key, value] of Object.entries(previous)) {
         if (value === undefined) delete process.env[key];

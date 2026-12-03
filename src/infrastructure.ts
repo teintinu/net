@@ -1,0 +1,996 @@
+import type { ManagedNode } from "./node.ts";
+import { runRemoteScript, type RemoteRunner } from "./remote.ts";
+
+/**
+ * Leitura de infraestrutura: médias de uso da VPS (CPU, memória, disco,
+ * processos e serviços) e consumo do cluster por nó e por pod.
+ *
+ * Tudo é somente leitura: nenhum recurso do cluster ou do sistema é criado,
+ * alterado ou removido. Quando uma leitura falha, a seção fica explicitamente
+ * indisponível (`error`) em vez de virar zero — um zero silencioso seria
+ * lido como "tudo tranquilo" na tela.
+ */
+
+export type InfrastructureNodeRole = ManagedNode["role"];
+
+export interface NodeCpuMetrics {
+  cores: number;
+  usagePercent: number;
+  load1: number;
+  load5: number;
+  load15: number;
+}
+
+export interface NodeMemoryMetrics {
+  totalMiB: number;
+  availableMiB: number;
+  usedMiB: number;
+  usagePercent: number;
+  swapTotalMiB: number;
+  swapUsedMiB: number;
+}
+
+export interface NodeDiskMetrics {
+  mount: string;
+  filesystem: string;
+  totalGiB: number;
+  usedGiB: number;
+  availableGiB: number;
+  usagePercent: number;
+}
+
+export interface NodeProcessMetrics {
+  pid: number;
+  command: string;
+  cpuPercent: number;
+  memoryMiB: number;
+}
+
+export interface NodeInfrastructure {
+  host: string;
+  role: InfrastructureNodeRole;
+  osName: string;
+  kernel: string;
+  uptimeSeconds: number;
+  cpu: NodeCpuMetrics;
+  memory: NodeMemoryMetrics;
+  disks: NodeDiskMetrics[];
+  processes: NodeProcessMetrics[];
+  services: string[];
+  readAt: string;
+  error: string | null;
+}
+
+export interface ClusterNodeMetric {
+  name: string;
+  ready: boolean;
+  cpuCores: number | null;
+  cpuUsagePercent: number | null;
+  memoryTotalMiB: number | null;
+  memoryUsedMiB: number | null;
+  memoryUsagePercent: number | null;
+}
+
+export interface PodConsumption {
+  namespace: string;
+  name: string;
+  node: string | null;
+  phase: string;
+  restarts: number;
+  cpuMillis: number | null;
+  memoryMiB: number | null;
+  cpuRequestMillis: number | null;
+  memoryRequestMiB: number | null;
+  cpuLimitMillis: number | null;
+  memoryLimitMiB: number | null;
+}
+
+export interface ClusterInfrastructure {
+  nodes: ClusterNodeMetric[];
+  pods: PodConsumption[];
+  /** O `kubectl top` respondeu: existe metrics-server ativo no cluster. */
+  metricsServer: boolean;
+  readAt: string;
+  error: string | null;
+}
+
+export interface ConsumptionEntry {
+  kind: "pod" | "process";
+  /** Namespace do pod ou host do processo. */
+  scope: string;
+  label: string;
+  node: string | null;
+  cpuMillis: number | null;
+  memoryMiB: number | null;
+  /** De onde veio o número: uso real (metrics-server) ou requisição declarada. */
+  source: "usage" | "request" | "process";
+}
+
+export interface ConsumptionRanking {
+  cpu: ConsumptionEntry[];
+  memory: ConsumptionEntry[];
+}
+
+export type OptimizationSeverity = "critical" | "warning" | "info";
+
+export interface Optimization {
+  id: string;
+  severity: OptimizationSeverity;
+  scope: string;
+  title: string;
+  detail: string;
+  action: string;
+}
+
+export interface InfrastructureTotals {
+  nodes: number;
+  cpuCores: number;
+  cpuUsagePercent: number | null;
+  memoryTotalMiB: number;
+  memoryUsedMiB: number;
+  memoryUsagePercent: number | null;
+  diskTotalGiB: number;
+  diskUsedGiB: number;
+  diskUsagePercent: number | null;
+  pods: number;
+  runningPods: number;
+}
+
+export interface InfrastructureCoverage {
+  nodesTotal: number;
+  nodesRead: number;
+  nodesFailed: number;
+  metricsServer: boolean;
+  errors: string[];
+}
+
+export interface InfrastructureSnapshot {
+  readAt: string;
+  nodes: NodeInfrastructure[];
+  cluster: ClusterInfrastructure;
+  totals: InfrastructureTotals;
+  consumers: ConsumptionRanking;
+  recommendations: Optimization[];
+  coverage: InfrastructureCoverage;
+}
+
+const nodeReadTimeoutMs = 45_000;
+const clusterReadTimeoutMs = 60_000;
+
+export async function collectInfrastructure(
+  nodes: readonly ManagedNode[],
+  options: {
+    runRemote?: RemoteRunner;
+    now?: () => Date;
+    /** Intervalo da amostra de CPU em segundos (mínimo aceito pelo script: 0.3). */
+    cpuSampleSeconds?: number;
+  } = {},
+): Promise<InfrastructureSnapshot> {
+  const runRemote = options.runRemote ?? runRemoteScript;
+  const now = options.now ?? (() => new Date());
+  const readAt = now().toISOString();
+  const controlPlane = nodes.find((node) => node.role === "control-plane") ?? null;
+
+  const nodeReads = await Promise.all(nodes.map(async (node): Promise<NodeInfrastructure> => {
+    try {
+      const output = await runRemote(
+        node,
+        buildNodeMetricsScript(options.cpuSampleSeconds ?? 0.7),
+        nodeReadTimeoutMs,
+      );
+      return parseNodeMetrics(output, { host: node.host, role: node.role, readAt });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "falha desconhecida";
+      return unavailableNode(node.host, readAt, `Não foi possível ler a VPS ${node.host}: ${detail}`, node.role);
+    }
+  }));
+
+  let cluster: ClusterInfrastructure;
+  if (!controlPlane) {
+    cluster = {
+      nodes: [],
+      pods: [],
+      metricsServer: false,
+      readAt,
+      error: "Nenhum control plane cadastrado: o consumo do cluster não pode ser lido.",
+    };
+  } else {
+    try {
+      const output = await runRemote(controlPlane, buildClusterMetricsScript(), clusterReadTimeoutMs);
+      cluster = parseClusterMetrics(output, readAt);
+      if (output.includes("K3S_NOT_INSTALLED")) {
+        cluster.error = `O control plane ${controlPlane.host} não tem o K3s instalado.`;
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "falha desconhecida";
+      cluster = {
+        nodes: [],
+        pods: [],
+        metricsServer: false,
+        readAt,
+        error: `Não foi possível ler o cluster pelo control plane ${controlPlane.host}: ${detail}`,
+      };
+    }
+  }
+
+  const totals = computeTotals(nodeReads, cluster);
+  const consumers = rankConsumers(nodeReads, cluster);
+  const snapshot: InfrastructureSnapshot = {
+    readAt,
+    nodes: nodeReads,
+    cluster,
+    totals,
+    consumers,
+    recommendations: [],
+    coverage: {
+      nodesTotal: nodes.length,
+      nodesRead: nodeReads.filter((node) => node.error === null).length,
+      nodesFailed: nodeReads.filter((node) => node.error !== null).length,
+      metricsServer: cluster.metricsServer,
+      errors: [
+        ...nodeReads.filter((node) => node.error !== null).map((node) => node.error as string),
+        ...(cluster.error ? [cluster.error] : []),
+      ],
+    },
+  };
+  snapshot.recommendations = analyzeInfrastructure(snapshot);
+  return snapshot;
+}
+
+/* ------------------------------------------------------------------ */
+/* Leitura remota                                                      */
+/* ------------------------------------------------------------------ */
+
+export function buildNodeMetricsScript(cpuSampleSeconds = 0.7): string {
+  const sample = Math.min(3, Math.max(0.3, cpuSampleSeconds));
+  // Valores vindos do inventário nunca entram no script: o script é fixo e a
+  // amostra de CPU usa apenas o intervalo controlado abaixo.
+  return `set -eu
+LC_ALL=C
+export LC_ALL
+host="$(hostname 2>/dev/null || uname -n)"
+os_name="$(sed -n 's/^PRETTY_NAME="\\{0,1\\}//p' /etc/os-release 2>/dev/null | head -n 1 | sed 's/"$//')"
+kernel="$(uname -r)"
+uptime_seconds="$(awk '{ printf "%d", $1 }' /proc/uptime 2>/dev/null || printf '0')"
+cores="$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || printf '0')"
+load="$(awk '{ printf "%s|%s|%s", $1, $2, $3 }' /proc/loadavg 2>/dev/null || printf '0|0|0')"
+cpu_sample() {
+  awk '/^cpu / { printf "%d %d", $2 + $3 + $4, $2 + $3 + $4 + $5 + $6 + $7 + $8 }' /proc/stat
+}
+before="$(cpu_sample)"
+sleep ${sample}
+after="$(cpu_sample)"
+cpu_usage="$(awk -v a="$before" -v b="$after" 'BEGIN {
+  split(a, x, " "); split(b, y, " ");
+  total = y[2] - x[2];
+  if (total <= 0) { print 0; exit }
+  value = (y[1] - x[1]) * 100 / total;
+  if (value < 0) value = 0;
+  if (value > 100) value = 100;
+  printf "%d", value;
+}')"
+memory="$(awk '/^MemTotal:/ { total = $2 } /^MemAvailable:/ { available = $2 } /^SwapTotal:/ { swap_total = $2 } /^SwapFree:/ { swap_free = $2 } END {
+  if (total <= 0) { print "0|0|0|0"; exit }
+  if (available < 0) available = 0;
+  if (swap_total < 0) swap_total = 0;
+  printf "%d|%d|%d|%d", total / 1024, available / 1024, swap_total / 1024, (swap_total - swap_free) / 1024;
+}' /proc/meminfo)"
+printf 'HOST=%s\\n' "$host"
+printf 'OS_NAME=%s\\n' "$os_name"
+printf 'KERNEL=%s\\n' "$kernel"
+printf 'UPTIME_SECONDS=%s\\n' "$uptime_seconds"
+printf 'CORES=%s\\n' "$cores"
+printf 'LOAD=%s\\n' "$load"
+printf 'CPU_USAGE=%s\\n' "$cpu_usage"
+printf 'MEMORY=%s\\n' "$memory"
+echo "DISK_BEGIN"
+df -Pk -x tmpfs -x devtmpfs -x overlay -x squashfs -x iso9660 2>/dev/null | awk 'NR > 1 && $2 >= 1048576 && $6 !~ /^\\/(run|sys|proc|dev)/ { printf "%s|%s|%d|%d|%d\\n", $6, $1, $3 / 1048576, $4 / 1048576, $2 / 1048576 }' | head -n 8 || true
+echo "DISK_END"
+echo "PROC_BEGIN"
+processes="$(ps -eo pid,comm,%cpu,rss --sort=-%cpu 2>/dev/null | tail -n +2 | head -n 6 || true)"
+if [ -z "$processes" ]; then
+  processes="$(ps -eo pid,comm,%cpu,rss 2>/dev/null | tail -n +2 | sort -k3 -nr | head -n 6 || true)"
+fi
+printf '%s\\n' "$processes" | awk 'NF >= 4 { pid = $1; cpu = $3; rss = $4; $1 = ""; $2 = ""; $3 = ""; $4 = ""; name = $0; sub(/^ +/, "", name); printf "%s|%s|%s|%d\\n", pid, name, cpu, rss / 1024 }'
+echo "PROC_END"
+echo "SERVICES_BEGIN"
+systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk '{ print $1 }' | sed 's/\\.service$//' | head -n 24 || true
+echo "SERVICES_END"
+echo "METRICS_DONE"`;
+}
+
+export function buildClusterMetricsScript(): string {
+  return `set -eu
+if [ ! -x /usr/local/bin/k3s ]; then echo "K3S_NOT_INSTALLED"; exit 0; fi
+K() { if [ "$(id -u)" -eq 0 ]; then /usr/local/bin/k3s kubectl "$@"; else sudo -n /usr/local/bin/k3s kubectl "$@"; fi; }
+echo "NODES_BEGIN"
+K get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.status.conditions[?(@.type=="Ready")].status}{"|"}{.status.capacity.cpu}{"|"}{.status.capacity.memory}{"|"}{.status.allocatable.cpu}{"|"}{.status.allocatable.memory}{"\\n"}{end}' 2>/dev/null || true
+echo "NODES_END"
+echo "TOP_NODES_BEGIN"
+K top nodes --no-headers 2>/dev/null || true
+echo "TOP_NODES_END"
+echo "PODS_BEGIN"
+K get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"|"}{.metadata.name}{"|"}{.spec.nodeName}{"|"}{.status.phase}{"|"}{range .status.containerStatuses[*]}{.restartCount}{" "}{end}{"|"}{range .spec.containers[*]}{.resources.requests.cpu}{"/"}{.resources.requests.memory}{" "}{end}{"|"}{range .spec.containers[*]}{.resources.limits.cpu}{"/"}{.resources.limits.memory}{" "}{end}{"\\n"}{end}' 2>/dev/null || true
+echo "PODS_END"
+echo "TOP_PODS_BEGIN"
+K top pods -A --containers --no-headers 2>/dev/null || true
+echo "TOP_PODS_END"
+echo "METRICS_DONE"`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Parsers                                                             */
+/* ------------------------------------------------------------------ */
+
+export function parseNodeMetrics(
+  output: string,
+  context: { host: string; role: InfrastructureNodeRole; readAt: string },
+): NodeInfrastructure {
+  if (!output.includes("METRICS_DONE")) {
+    return unavailableNode(context.host, context.readAt, `A VPS ${context.host} não devolveu as métricas completas.`, context.role);
+  }
+  const values = readKeyValues(output);
+  const disks = readSection(output, "DISK").map(parseDiskLine).filter((disk): disk is NodeDiskMetrics => disk !== null);
+  const processes = readSection(output, "PROC")
+    .map(parseProcessLine)
+    .filter((process): process is NodeProcessMetrics => process !== null)
+    .slice(0, 6);
+  const services = readSection(output, "SERVICES")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && /^[\w.@-]+$/.test(line))
+    .slice(0, 24);
+
+  const memory = (values.get("MEMORY") ?? "").split("|").map((value) => toInteger(value));
+  const totalMiB = memory[0] ?? 0;
+  const availableMiB = memory[1] ?? 0;
+  const load = (values.get("LOAD") ?? "").split("|").map((value) => toFloat(value));
+  const cores = toInteger(values.get("CORES") ?? "");
+
+  return {
+    host: context.host,
+    role: context.role,
+    osName: values.get("OS_NAME") ?? "",
+    kernel: values.get("KERNEL") ?? "",
+    uptimeSeconds: toInteger(values.get("UPTIME_SECONDS") ?? ""),
+    cpu: {
+      cores,
+      usagePercent: clampPercent(toFloat(values.get("CPU_USAGE") ?? "")),
+      load1: load[0] ?? 0,
+      load5: load[1] ?? 0,
+      load15: load[2] ?? 0,
+    },
+    memory: {
+      totalMiB,
+      availableMiB,
+      usedMiB: Math.max(0, totalMiB - availableMiB),
+      usagePercent: percent(totalMiB - availableMiB, totalMiB),
+      swapTotalMiB: memory[2] ?? 0,
+      swapUsedMiB: memory[3] ?? 0,
+    },
+    disks,
+    processes,
+    services,
+    readAt: context.readAt,
+    error: null,
+  };
+}
+
+export function parseClusterMetrics(output: string, readAt: string): ClusterInfrastructure {
+  const completed = output.includes("METRICS_DONE");
+  const topNodes = readSection(output, "TOP_NODES");
+  const topPods = readSection(output, "TOP_PODS");
+  const metricsServer = topNodes.length > 0 || topPods.length > 0;
+
+  const usageByNode = new Map<string, { cpuUsagePercent: number | null; memoryUsedMiB: number | null }>();
+  for (const line of topNodes) {
+    const fields = line.trim().split(/\s+/);
+    const [name, , cpuPercent, memory] = fields;
+    if (!name) continue;
+    usageByNode.set(name, {
+      cpuUsagePercent: percentToken(cpuPercent),
+      memoryUsedMiB: quantityToken(memory),
+    });
+  }
+
+  const usageByPod = new Map<string, { cpuMillis: number; memoryMiB: number }>();
+  for (const line of topPods) {
+    const fields = line.trim().split(/\s+/);
+    const [namespace, pod, , cpu, memory] = fields;
+    if (!namespace || !pod) continue;
+    const key = `${namespace}/${pod}`;
+    const parsedCpu = cpuToken(cpu);
+    const parsedMemory = quantityToken(memory);
+    if (parsedCpu === null && parsedMemory === null) continue;
+    const current = usageByPod.get(key) ?? { cpuMillis: 0, memoryMiB: 0 };
+    current.cpuMillis += parsedCpu ?? 0;
+    current.memoryMiB += parsedMemory ?? 0;
+    usageByPod.set(key, current);
+  }
+
+  const nodes = readSection(output, "NODES")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line): ClusterNodeMetric | null => {
+      const [name, ready, capacityCpu, capacityMemory] = line.split("|");
+      if (!name) return null;
+      const usage = usageByNode.get(name);
+      return {
+        name,
+        ready: (ready ?? "").toLowerCase() === "true",
+        cpuCores: capacityCpu ? cpuMillis(capacityCpu) / 1000 : null,
+        cpuUsagePercent: usage?.cpuUsagePercent ?? null,
+        memoryTotalMiB: capacityMemory ? toMiB(capacityMemory) : null,
+        memoryUsedMiB: usage?.memoryUsedMiB ?? null,
+        memoryUsagePercent: usage?.memoryUsedMiB != null && capacityMemory
+          ? percent(usage.memoryUsedMiB, toMiB(capacityMemory))
+          : null,
+      };
+    })
+    .filter((node): node is ClusterNodeMetric => node !== null);
+
+  const pods = readSection(output, "PODS")
+    .map((line) => line.trimEnd())
+    .filter(Boolean)
+    .map((line): PodConsumption | null => {
+      const [namespace, name, node, phase, restarts, requests, limits] = line.split("|");
+      if (!namespace || !name) return null;
+      const usage = usageByPod.get(`${namespace}/${name}`);
+      return {
+        namespace,
+        name,
+        node: node?.trim() ? node.trim() : null,
+        phase: (phase ?? "").trim() || "Unknown",
+        restarts: sumIntegers(restarts ?? ""),
+        cpuMillis: usage ? usage.cpuMillis : null,
+        memoryMiB: usage && usage.memoryMiB > 0 ? usage.memoryMiB : null,
+        cpuRequestMillis: sumResourceTokens(requests ?? "", "cpu", cpuMillis),
+        memoryRequestMiB: sumResourceTokens(requests ?? "", "memory", toMiB),
+        cpuLimitMillis: sumResourceTokens(limits ?? "", "cpu", cpuMillis),
+        memoryLimitMiB: sumResourceTokens(limits ?? "", "memory", toMiB),
+      };
+    })
+    .filter((pod): pod is PodConsumption => pod !== null);
+
+  return {
+    nodes,
+    pods,
+    metricsServer,
+    readAt,
+    error: completed ? null : "O control plane não devolveu o inventário completo do cluster.",
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Análise                                                             */
+/* ------------------------------------------------------------------ */
+
+export function computeTotals(
+  nodes: readonly NodeInfrastructure[],
+  cluster: ClusterInfrastructure,
+): InfrastructureTotals {
+  const readable = nodes.filter((node) => node.error === null);
+  const cpuCores = readable.reduce((total, node) => total + node.cpu.cores, 0);
+  const cpuUsed = readable.reduce((total, node) => total + node.cpu.cores * (node.cpu.usagePercent / 100), 0);
+  const memoryTotalMiB = readable.reduce((total, node) => total + node.memory.totalMiB, 0);
+  const memoryUsedMiB = readable.reduce((total, node) => total + node.memory.usedMiB, 0);
+  const rootDisks = readable.map((node) => node.disks.find((disk) => disk.mount === "/") ?? node.disks[0]);
+  const diskTotalGiB = rootDisks.reduce((total, disk) => total + (disk?.totalGiB ?? 0), 0);
+  const diskUsedGiB = rootDisks.reduce((total, disk) => total + (disk?.usedGiB ?? 0), 0);
+  const runningPods = cluster.pods.filter((pod) => pod.phase === "Running").length;
+
+  return {
+    nodes: nodes.length,
+    cpuCores,
+    cpuUsagePercent: cpuCores > 0 ? percent(cpuUsed, cpuCores) : null,
+    memoryTotalMiB,
+    memoryUsedMiB,
+    memoryUsagePercent: percent(memoryUsedMiB, memoryTotalMiB),
+    diskTotalGiB,
+    diskUsedGiB,
+    diskUsagePercent: percent(diskUsedGiB, diskTotalGiB),
+    pods: cluster.pods.length,
+    runningPods,
+  };
+}
+
+export function rankConsumers(
+  nodes: readonly NodeInfrastructure[],
+  cluster: ClusterInfrastructure,
+): ConsumptionRanking {
+  const allPods: ConsumptionEntry[] = cluster.pods.map((pod) => {
+    const usage = pod.cpuMillis !== null || pod.memoryMiB !== null;
+    return {
+      kind: "pod",
+      scope: pod.namespace,
+      label: pod.name,
+      node: pod.node,
+      cpuMillis: pod.cpuMillis ?? pod.cpuRequestMillis,
+      memoryMiB: pod.memoryMiB ?? pod.memoryRequestMiB,
+      source: usage ? "usage" : "request",
+    };
+  });
+  // Comparar uso medido com requisição declarada na mesma lista faria um pod
+  // ocioso com request alto aparecer acima de quem realmente consome. Quando
+  // existe uso medido, o ranking é só dele; a requisição é o plano B.
+  const measured = allPods.some((entry) => entry.source === "usage");
+  const pods = measured
+    ? allPods.filter((entry) => entry.source === "usage")
+    : allPods.filter((entry) => entry.source === "request");
+  const processes: ConsumptionEntry[] = nodes
+    .filter((node) => node.error === null)
+    .flatMap((node) => node.processes.map((process): ConsumptionEntry => ({
+      kind: "process",
+      scope: node.host,
+      label: process.command,
+      node: node.host,
+      cpuMillis: Math.round(process.cpuPercent * 10),
+      memoryMiB: Math.round(process.memoryMiB),
+      source: "process",
+    })));
+
+  return {
+    cpu: [...pods, ...processes]
+      .filter((entry) => (entry.cpuMillis ?? 0) > 0)
+      .sort((left, right) => (right.cpuMillis ?? 0) - (left.cpuMillis ?? 0))
+      .slice(0, 8),
+    memory: [...pods, ...processes]
+      .filter((entry) => (entry.memoryMiB ?? 0) > 0)
+      .sort((left, right) => (right.memoryMiB ?? 0) - (left.memoryMiB ?? 0))
+      .slice(0, 8),
+  };
+}
+
+export function analyzeInfrastructure(snapshot: InfrastructureSnapshot): Optimization[] {
+  const findings: Optimization[] = [];
+  const add = (
+    id: string,
+    severity: OptimizationSeverity,
+    scope: string,
+    title: string,
+    detail: string,
+    action: string,
+  ) => {
+    if (findings.some((entry) => entry.id === id)) return;
+    findings.push({ id, severity, scope, title, detail, action });
+  };
+
+  for (const node of snapshot.nodes) {
+    if (node.error) {
+      add(
+        `node-unreadable:${node.host}`,
+        "critical",
+        node.host,
+        `Sem leitura da VPS ${node.host}`,
+        node.error,
+        "Confirme que o nó responde por SSH e que a chave do app continua autorizada. Enquanto isso, os números desta VPS ficam ausentes da tela.",
+      );
+      continue;
+    }
+
+    const rootDisk = node.disks.find((disk) => disk.mount === "/");
+    if (rootDisk && rootDisk.usagePercent >= 90) {
+      add(
+        `disk-critical:${node.host}`,
+        "critical",
+        node.host,
+        `Disco raiz de ${node.host} em ${formatPercent(rootDisk.usagePercent)}`,
+        `Sobram ${formatGiB(rootDisk.availableGiB)} de ${formatGiB(rootDisk.totalGiB)} no filesystem raiz. O K3s grava imagens e volumes em /var/lib/rancher; com o disco cheio o nó entra em DiskPressure e os pods são despejados.`,
+        "Libere espaço antes de continuar: remova imagens antigas do containerd e volumes órfãos, e reveja a retenção de logs do systemd/journal. O painel volta a acompanhar o uso a cada atualização.",
+      );
+    } else if (rootDisk && rootDisk.usagePercent >= 80) {
+      add(
+        `disk-warning:${node.host}`,
+        "warning",
+        node.host,
+        `Disco raiz de ${node.host} em ${formatPercent(rootDisk.usagePercent)}`,
+        `Uso de ${formatGiB(rootDisk.usedGiB)} em ${formatGiB(rootDisk.totalGiB)}. Ainda há folga, mas imagens novas e backups podem encostar no limite.`,
+        "Acompanhe o crescimento diário e programe a limpeza de imagens não usadas antes de publicar uma versão nova do gerenciador.",
+      );
+    }
+
+    const dataDisk = node.disks.find((disk) => disk.mount !== "/" && disk.usagePercent >= 85);
+    if (dataDisk) {
+      add(
+        `disk-mount:${node.host}:${dataDisk.mount}`,
+        dataDisk.usagePercent >= 92 ? "critical" : "warning",
+        node.host,
+        `${dataDisk.mount} de ${node.host} em ${formatPercent(dataDisk.usagePercent)}`,
+        `O volume ${dataDisk.mount} (${formatGiB(dataDisk.totalGiB)}) está com ${formatGiB(dataDisk.usedGiB)} ocupados.`,
+        "Confira o que cresce nesse volume (dados do banco, logs ou volumes persistentes) antes que ele afete os workloads.",
+      );
+    }
+
+    if (node.memory.usagePercent >= 90) {
+      add(
+        `memory-critical:${node.host}`,
+        "critical",
+        node.host,
+        `Memória de ${node.host} em ${formatPercent(node.memory.usagePercent)}`,
+        `${formatMiB(node.memory.usedMiB)} de ${formatMiB(node.memory.totalMiB)} em uso. Abaixo de 10% livres o OOM killer pode encerrar pods.`,
+        "Reduza limites altos demais ou mova workloads para outro nó; o painel mostra quais pods mais consomem memória.",
+      );
+    } else if (node.memory.usagePercent >= 80) {
+      add(
+        `memory-warning:${node.host}`,
+        "warning",
+        node.host,
+        `Memória de ${node.host} em ${formatPercent(node.memory.usagePercent)}`,
+        `${formatMiB(node.memory.availableMiB)} ainda disponíveis de ${formatMiB(node.memory.totalMiB)}.`,
+        "Acompanhe o crescimento; se continuar subindo, revise os limites de memória dos pods que mais consomem.",
+      );
+    }
+
+    if (node.memory.swapUsedMiB > 64) {
+      add(
+        `swap:${node.host}`,
+        "warning",
+        node.host,
+        `Swap em uso em ${node.host}`,
+        `${formatMiB(node.memory.swapUsedMiB)} de swap ocupados. Isso indica pressão de memória e degrada a latência do cluster.`,
+        "Investigue os processos e pods que mais consomem memória e ajuste limites ou adicione memória ao nó.",
+      );
+    }
+
+    if (node.cpu.cores > 0 && node.cpu.load1 > node.cpu.cores) {
+      add(
+        `load:${node.host}`,
+        "warning",
+        node.host,
+        `Fila de CPU em ${node.host}`,
+        `Carga média de ${node.cpu.load1.toFixed(2)} para ${node.cpu.cores} vCPU. A carga média acima do número de vCPUs significa processos esperando processador.`,
+        "Veja os processos e pods no topo do ranking de CPU e distribua os workloads ou reduza réplicas simultâneas.",
+      );
+    } else if (node.cpu.usagePercent >= 85) {
+      add(
+        `cpu:${node.host}`,
+        "warning",
+        node.host,
+        `CPU de ${node.host} em ${formatPercent(node.cpu.usagePercent)}`,
+        `A amostra de uso ficou em ${formatPercent(node.cpu.usagePercent)} de ${node.cpu.cores} vCPU.`,
+        "Avalie limites de CPU dos pods e considere mover um workload para outro nó.",
+      );
+    }
+  }
+
+  if (snapshot.cluster.error) {
+    add(
+      "cluster-unreadable",
+      "critical",
+      "cluster",
+      "Consumo do cluster indisponível",
+      snapshot.cluster.error,
+      "Confirme que o control plane está correto no inventário e que responde por SSH; o painel lê o cluster por ele.",
+    );
+    return sortFindings(findings);
+  }
+
+  if (!snapshot.cluster.metricsServer) {
+    add(
+      "metrics-server",
+      "warning",
+      "cluster",
+      "Sem métricas de uso por pod",
+      "O cluster não respondeu ao `kubectl top`; o consumo por pod fica limitado às requisições declaradas no manifesto.",
+      "Instale o metrics-server no cluster para o painel mostrar o uso real de CPU e memória por serviço, em vez da requisição declarada.",
+    );
+  }
+
+  if (snapshot.cluster.metricsServer) {
+    const withoutMetrics = snapshot.cluster.nodes.filter(
+      (node) => node.cpuUsagePercent === null && node.memoryUsagePercent === null,
+    );
+    if (withoutMetrics.length > 0) {
+      add(
+        "node-metrics-missing",
+        "warning",
+        "cluster",
+        `${withoutMetrics.length} nó(s) sem métricas de uso`,
+        `O metrics-server respondeu, mas não devolveu uso para ${withoutMetrics.map((node) => node.name).join(", ")}. O ranking desses nós fica incompleto.`,
+        "Confira se o kubelet do nó responde ao metrics-server (porta 10250 e certificado válido) e se as métricas aparecem em kubectl top nodes.",
+      );
+    }
+  }
+
+  const notReady = snapshot.cluster.nodes.filter((node) => !node.ready);
+  if (notReady.length > 0) {
+    add(
+      "nodes-not-ready",
+      "critical",
+      "cluster",
+      `${notReady.length} nó(s) não Ready`,
+      `Nós fora do cluster: ${notReady.map((node) => node.name).join(", ")}.`,
+      "Verifique a conectividade SSH e o serviço do K3s nesses nós; workloads não são reagendados para nós NotReady.",
+    );
+  }
+
+  for (const node of snapshot.cluster.nodes) {
+    if (node.ready && node.memoryUsagePercent !== null && node.memoryUsagePercent >= 90) {
+      add(
+        `cluster-memory:${node.name}`,
+        "warning",
+        node.name,
+        `Nó ${node.name} com memória em ${formatPercent(node.memoryUsagePercent)}`,
+        `O uso medido pelo cluster chegou a ${formatMiB(node.memoryUsedMiB ?? 0)} de ${formatMiB(node.memoryTotalMiB ?? 0)}.`,
+        "Revise os pods sem limite de memória nesse nó: sem limite, um pod pode consumir toda a memória do nó.",
+      );
+    }
+  }
+
+  const podsWithoutRequests = snapshot.cluster.pods.filter((pod) => pod.cpuRequestMillis === null && pod.memoryRequestMiB === null && pod.phase !== "Succeeded");
+  const podsWithoutLimits = snapshot.cluster.pods.filter((pod) => pod.cpuLimitMillis === null && pod.memoryLimitMiB === null && pod.phase !== "Succeeded");
+  if (podsWithoutRequests.length > 0) {
+    add(
+      "pods-without-requests",
+      "warning",
+      "cluster",
+      `${podsWithoutRequests.length} pod(s) sem requisição de CPU e memória`,
+      `Sem requisição o scheduler não reserva capacidade: ${describePods(podsWithoutRequests)}.`,
+      "Declare requests nos Deployments. Sem isso o K3s pode agendar pods demais no mesmo nó e gerar disputa por CPU e memória.",
+    );
+  }
+  if (podsWithoutLimits.length > 0) {
+    add(
+      "pods-without-limits",
+      "warning",
+      "cluster",
+      `${podsWithoutLimits.length} pod(s) sem limite de CPU e memória`,
+      `Um pod sem limite pode consumir todo o nó: ${describePods(podsWithoutLimits)}.`,
+      "Declare limits nos Deployments para que o kubelet consiga conter um serviço descontrolado antes que ele derrube os vizinhos.",
+    );
+  }
+
+  const restarting = snapshot.cluster.pods.filter((pod) => pod.restarts >= 5);
+  if (restarting.length > 0) {
+    add(
+      "pods-restarting",
+      "warning",
+      "cluster",
+      `${restarting.length} pod(s) com reinícios`,
+      `Reinícios indicam falha repetida de inicialização ou liveness: ${describePods(restarting, (pod) => `${pod.restarts} reinícios`)}.`,
+      "Abra os eventos do namespace e os logs do container para identificar se é OOM, probe ou falha de dependência.",
+    );
+  }
+
+  const stuck = snapshot.cluster.pods.filter((pod) => ["Pending", "Failed", "Unknown"].includes(pod.phase));
+  if (stuck.length > 0) {
+    add(
+      "pods-stuck",
+      "warning",
+      "cluster",
+      `${stuck.length} pod(s) fora de execução`,
+      describePods(stuck, (pod) => pod.phase),
+      "Um pod Pending costuma indicar falta de recurso ou volume; um Failed precisa de logs para identificar a causa.",
+    );
+  }
+
+  const topPod = snapshot.consumers.cpu.find((entry) => entry.kind === "pod");
+  const totalCpuMillis = snapshot.totals.cpuCores * 1000;
+  if (topPod && topPod.cpuMillis !== null && totalCpuMillis > 0 && topPod.source === "usage" && topPod.cpuMillis >= totalCpuMillis * 0.5) {
+    add(
+      `pod-cpu-share:${topPod.scope}/${topPod.label}`,
+      "info",
+      `${topPod.scope}/${topPod.label}`,
+      `${topPod.label} concentra o CPU do cluster`,
+      `O pod consome ${topPod.cpuMillis}m, metade ou mais de toda a CPU disponível (${Math.round(totalCpuMillis)}m).`,
+      "Verifique se esse serviço é o esperado no topo e se cabe dividir carga ou réplica; um único pod no limite derruba a latência dos demais.",
+    );
+  }
+
+  if (findings.length === 0) {
+    add(
+      "healthy",
+      "info",
+      "cluster",
+      "Nada crítico no momento",
+      "Disco, CPU e memória estão abaixo dos limites de atenção e os pods declaram recursos.",
+      "Continue acompanhando; o painel atualiza sozinho a cada atualização.",
+    );
+  }
+
+  return sortFindings(findings);
+}
+
+/* ------------------------------------------------------------------ */
+/* Auxiliares                                                          */
+/* ------------------------------------------------------------------ */
+
+function unavailableNode(
+  host: string,
+  readAt: string,
+  error: string,
+  role: InfrastructureNodeRole = "worker",
+): NodeInfrastructure {
+  return {
+    host,
+    role,
+    osName: "",
+    kernel: "",
+    uptimeSeconds: 0,
+    cpu: { cores: 0, usagePercent: 0, load1: 0, load5: 0, load15: 0 },
+    memory: { totalMiB: 0, availableMiB: 0, usedMiB: 0, usagePercent: 0, swapTotalMiB: 0, swapUsedMiB: 0 },
+    disks: [],
+    processes: [],
+    services: [],
+    readAt,
+    error,
+  };
+}
+
+function parseDiskLine(line: string): NodeDiskMetrics | null {
+  const [mount, filesystem, used, available, total] = line.trim().split("|");
+  if (!mount || !filesystem) return null;
+  const totalGiB = toInteger(total ?? "");
+  if (totalGiB <= 0) return null;
+  const usedGiB = toInteger(used ?? "");
+  return {
+    mount,
+    filesystem,
+    totalGiB,
+    usedGiB,
+    availableGiB: toInteger(available ?? ""),
+    usagePercent: percent(usedGiB, totalGiB),
+  };
+}
+
+function parseProcessLine(line: string): NodeProcessMetrics | null {
+  const [pid, command, cpu, memory] = line.trim().split("|");
+  if (!pid || !command) return null;
+  return {
+    pid: toInteger(pid),
+    command: command.slice(0, 80),
+    cpuPercent: toFloat(cpu ?? ""),
+    memoryMiB: toInteger(memory ?? ""),
+  };
+}
+
+function readKeyValues(output: string): Map<string, string> {
+  const values = new Map<string, string>();
+  for (const line of output.split(/\r?\n/)) {
+    if (!line || line.includes("_BEGIN") || line.includes("_END")) continue;
+    const separator = line.indexOf("=");
+    if (separator <= 0) continue;
+    values.set(line.slice(0, separator).trim(), line.slice(separator + 1).trim());
+  }
+  return values;
+}
+
+function readSection(output: string, name: string): string[] {
+  const lines: string[] = [];
+  let inside = false;
+  for (const line of output.split(/\r?\n/)) {
+    if (line === `${name}_BEGIN`) {
+      inside = true;
+      continue;
+    }
+    if (line === `${name}_END`) {
+      inside = false;
+      continue;
+    }
+    if (inside && line.trim().length > 0) lines.push(line);
+  }
+  return lines;
+}
+
+function sumIntegers(value: string): number {
+  return value
+    .split(/\s+/)
+    .map((entry) => toInteger(entry))
+    .reduce((total, entry) => total + entry, 0);
+}
+
+function sumResourceTokens(
+  value: string,
+  part: "cpu" | "memory",
+  parse: (token: string) => number,
+): number | null {
+  let total = 0;
+  let declared = false;
+  for (const token of value.trim().split(/\s+/)) {
+    if (!token) continue;
+    const [cpu, memory] = token.split("/");
+    const raw = part === "cpu" ? cpu : memory;
+    if (!raw) continue;
+    const parsed = parse(raw);
+    if (parsed <= 0) continue;
+    total += parsed;
+    declared = true;
+  }
+  return declared ? total : null;
+}
+
+/** Converte quantidades do Kubernetes (500m, 2, 128Mi, 1Gi) em milicores. */
+export function cpuMillis(value: string): number {
+  const text = value.trim();
+  if (!text) return 0;
+  if (text.endsWith("m")) return Math.round(toFloat(text.slice(0, -1)));
+  if (text.endsWith("n")) return Math.round(toFloat(text.slice(0, -1)) / 1_000_000);
+  return Math.round(toFloat(text) * 1000);
+}
+
+/** Converte quantidades do Kubernetes (Ki, Mi, Gi, K, M, G, bytes) em MiB. */
+export function toMiB(value: string): number {
+  const text = value.trim();
+  if (!text) return 0;
+  const match = text.match(/^([\d.]+)([A-Za-z]*)$/);
+  if (!match) return 0;
+  const amount = toFloat(match[1] ?? "");
+  const unit = match[2] ?? "";
+  const multipliers: Record<string, number> = {
+    "": 1 / (1024 * 1024),
+    Ki: 1 / 1024,
+    Mi: 1,
+    Gi: 1024,
+    Ti: 1024 * 1024,
+    K: 1000 / (1024 * 1024),
+    M: 1_000_000 / (1024 * 1024),
+    G: 1_000_000_000 / (1024 * 1024),
+    T: 1_000_000_000_000 / (1024 * 1024),
+  };
+  return Math.round(amount * (multipliers[unit] ?? 0));
+}
+
+/** "37%"/"1500m" do `kubectl top nodes`; ausente ou `<unknown>` vira null. */
+function percentToken(value: string | undefined): number | null {
+  if (!value || !/^\d+(?:\.\d+)?%$/.test(value.trim())) return null;
+  return clampPercent(toFloat(value.trim().slice(0, -1)));
+}
+
+/** CPU do `kubectl top`: "12m", "1" ou "0"; `<unknown>` vira null. */
+function cpuToken(value: string | undefined): number | null {
+  if (!value) return null;
+  const text = value.trim();
+  if (!/^\d+(?:\.\d+)?(?:m|n)?$/.test(text)) return null;
+  return cpuMillis(text);
+}
+
+/** Memória do `kubectl top`: "128Mi", "1Gi" ou "0"; `<unknown>` vira null. */
+function quantityToken(value: string | undefined): number | null {
+  if (!value) return null;
+  const text = value.trim();
+  if (!/^\d+(?:\.\d+)?(?:[KMGTP]i?)?$/.test(text)) return null;
+  return toMiB(text);
+}
+
+function toInteger(value: string): number {
+  const parsed = Number.parseInt(value.trim(), 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+function toFloat(value: string): number {
+  const parsed = Number.parseFloat(value.trim());
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+function clampPercent(value: number): number {
+  return Math.min(100, Math.max(0, Math.round(value * 10) / 10));
+}
+
+export function percent(used: number, total: number): number {
+  if (!Number.isFinite(total) || total <= 0) return 0;
+  return Math.min(100, Math.max(0, Math.round((used / total) * 1000) / 10));
+}
+
+function formatPercent(value: number): string {
+  return `${value.toFixed(1).replace(".0", "")}%`;
+}
+
+function formatGiB(value: number): string {
+  return `${value.toFixed(value >= 10 ? 0 : 1)} GiB`;
+}
+
+function formatMiB(value: number): string {
+  if (value >= 1024) return `${(value / 1024).toFixed(1)} GiB`;
+  return `${Math.round(value)} MiB`;
+}
+
+function describePods(pods: readonly PodConsumption[], extra?: (pod: PodConsumption) => string): string {
+  return pods
+    .slice(0, 4)
+    .map((pod) => `${pod.namespace}/${pod.name}${extra ? ` (${extra(pod)})` : ""}`)
+    .join(", ") + (pods.length > 4 ? ` e mais ${pods.length - 4}` : "");
+}
+
+function sortFindings(findings: Optimization[]): Optimization[] {
+  const weight: Record<OptimizationSeverity, number> = { critical: 0, warning: 1, info: 2 };
+  return [...findings].sort((left, right) => weight[left.severity] - weight[right.severity]);
+}

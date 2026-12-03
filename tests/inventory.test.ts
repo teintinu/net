@@ -502,3 +502,12 @@ describe("inventory", () => {
     }
   });
 });
+
+describe("readiness do inventário", () => {
+  test("ping responde com o banco aberto e falha depois de fechar", async () => {
+    const inventory = await createTestInventory();
+    expect(() => inventory.ping()).not.toThrow();
+    inventory.close();
+    expect(() => inventory.ping()).toThrow();
+  });
+});

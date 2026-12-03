@@ -1,7 +1,7 @@
 import type { Inventory } from "./inventory.ts";
 import {
-  projectDnsTargets,
   reconcileProjectDns,
+  resolveProjectDnsTargets,
   type ProjectDnsReconcileResult,
 } from "./project-dns.ts";
 
@@ -35,7 +35,7 @@ export function startProjectDnsScheduler(
   const runNow = (): Promise<void> => {
     if (activeRun) return activeRun;
     activeRun = (async () => {
-      for (const target of projectDnsTargets) {
+      for (const target of resolveProjectDnsTargets(inventory)) {
         try {
           await reconcile({ inventory, target });
         } catch (error) {

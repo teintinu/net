@@ -1,4 +1,5 @@
 import { createInventory } from "./src/inventory.ts";
+import { createHealthState } from "./src/health.ts";
 import { startServer } from "./src/server.ts";
 import { startDnsFirewallScheduler, type DnsFirewallScheduler } from "./src/dns-firewall-scheduler.ts";
 import { startProjectDnsScheduler, type ProjectDnsScheduler } from "./src/project-dns-scheduler.ts";
@@ -7,6 +8,7 @@ import { startPublicationScheduler, type PublicationScheduler } from "./src/publ
 import { detectRuntimeContext } from "./src/runtime-context.ts";
 
 const inventory = createInventory();
+const health = createHealthState();
 let server: ReturnType<typeof startServer> | undefined;
 let firewallScheduler: DnsFirewallScheduler | undefined;
 let projectDnsScheduler: ProjectDnsScheduler | undefined;
@@ -14,7 +16,7 @@ let dnsServiceScheduler: DnsServiceScheduler | undefined;
 let publicationScheduler: PublicationScheduler | undefined;
 
 try {
-  server = startServer(inventory);
+  server = startServer(inventory, health);
   // Quando o inventário é operado pelo manager publicado no cluster, o app local
   // fica apenas como console/build e não disputa SSH com o outro scheduler.
   const runtime = detectRuntimeContext();
@@ -41,6 +43,9 @@ try {
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
+    // Primeiro sai do balanceamento (/ready = 503), depois encerra o servidor:
+    // o pod antigo só deixa de atender quando nenhum tráfego novo chega nele.
+    health.draining = true;
     firewallScheduler?.stop();
     projectDnsScheduler?.stop();
     dnsServiceScheduler?.stop();

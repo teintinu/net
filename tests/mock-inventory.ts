@@ -285,6 +285,7 @@ export function createMockInventory(): MockInventory {
     setSetting(key, value) {
       settings.set(key, value);
     },
+    ping() {},
     saveDnsDelegation(delegation) {
       delegations.set(delegation.zone, delegation);
       return delegation;

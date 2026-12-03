@@ -18,7 +18,7 @@ const input: ProjectInput = {
   manifestPath: "deploy/kubernetes.yaml",
   authMode: "none",
   port: 8080,
-  healthPath: "/",
+  healthPath: "/health",
   zone: null,
 };
 
