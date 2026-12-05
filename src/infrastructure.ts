@@ -46,6 +46,12 @@ export interface NodeProcessMetrics {
   memoryMiB: number;
 }
 
+export interface PvcUsage {
+  namespace: string;
+  pvc: string;
+  usedMiB: number;
+}
+
 export interface NodeInfrastructure {
   host: string;
   role: InfrastructureNodeRole;
@@ -57,6 +63,8 @@ export interface NodeInfrastructure {
   disks: NodeDiskMetrics[];
   processes: NodeProcessMetrics[];
   services: string[];
+  /** Uso real dos volumes local-path que vivem nesta VPS. */
+  pvcUsage: PvcUsage[];
   readAt: string;
   error: string | null;
 }
@@ -76,7 +84,11 @@ export interface PodConsumption {
   name: string;
   node: string | null;
   phase: string;
+  image: string;
   restarts: number;
+  /** Bytes acumulados desde o início do pod (kubelet summary API). */
+  networkRxBytes: number | null;
+  networkTxBytes: number | null;
   cpuMillis: number | null;
   memoryMiB: number | null;
   cpuRequestMillis: number | null;
@@ -85,30 +97,50 @@ export interface PodConsumption {
   memoryLimitMiB: number | null;
 }
 
+export interface ClusterIngress {
+  namespace: string;
+  hosts: string[];
+}
+
 export interface ClusterInfrastructure {
   nodes: ClusterNodeMetric[];
   pods: PodConsumption[];
+  /** Uso real dos volumes persistentes (local-path), medido pelo kubelet. */
+  pvcUsage: PvcUsage[];
+  ingresses: ClusterIngress[];
   /** O `kubectl top` respondeu: existe metrics-server ativo no cluster. */
   metricsServer: boolean;
   readAt: string;
   error: string | null;
 }
 
-export interface ConsumptionEntry {
-  kind: "pod" | "process";
-  /** Namespace do pod ou host do processo. */
-  scope: string;
-  label: string;
-  node: string | null;
+export interface RepositoryTotals {
   cpuMillis: number | null;
   memoryMiB: number | null;
-  /** De onde veio o número: uso real (metrics-server) ou requisição declarada. */
-  source: "usage" | "request" | "process";
+  diskMiB: number | null;
+  networkRxBytes: number | null;
+  networkTxBytes: number | null;
 }
 
-export interface ConsumptionRanking {
-  cpu: ConsumptionEntry[];
-  memory: ConsumptionEntry[];
+export interface RepositoryShares {
+  cpu: number | null;
+  memory: number | null;
+  disk: number | null;
+  networkRx: number | null;
+  networkTx: number | null;
+}
+
+export interface RepositoryConsumption {
+  /** Chave estável do grupo (repositório ou namespace sem repositório). */
+  key: string;
+  /** owner/projeto do GitHub, quando conhecido. */
+  repository: string | null;
+  namespaces: string[];
+  pods: PodConsumption[];
+  totals: RepositoryTotals;
+  /** Fração do recurso em relação ao total de todos os repositórios (%). */
+  shares: RepositoryShares;
+  podsWithoutMetrics: number;
 }
 
 export type OptimizationSeverity = "critical" | "warning" | "info";
@@ -149,7 +181,9 @@ export interface InfrastructureSnapshot {
   nodes: NodeInfrastructure[];
   cluster: ClusterInfrastructure;
   totals: InfrastructureTotals;
-  consumers: ConsumptionRanking;
+  repositories: RepositoryConsumption[];
+  /** Soma de todos os repositórios; base dos percentuais. */
+  repositoryTotals: RepositoryTotals;
   recommendations: Optimization[];
   coverage: InfrastructureCoverage;
 }
@@ -164,6 +198,10 @@ export async function collectInfrastructure(
     now?: () => Date;
     /** Intervalo da amostra de CPU em segundos (mínimo aceito pelo script: 0.3). */
     cpuSampleSeconds?: number;
+    /** Mapa namespace → owner/repositório definido pelo usuário. */
+    repositories?: Record<string, string>;
+    /** Mapa hostname público → owner/repositório vindo do catálogo de projetos. */
+    hostRepositories?: Record<string, string>;
   } = {},
 ): Promise<InfrastructureSnapshot> {
   const runRemote = options.runRemote ?? runRemoteScript;
@@ -190,6 +228,8 @@ export async function collectInfrastructure(
     cluster = {
       nodes: [],
       pods: [],
+      pvcUsage: [],
+      ingresses: [],
       metricsServer: false,
       readAt,
       error: "Nenhum control plane cadastrado: o consumo do cluster não pode ser lido.",
@@ -206,6 +246,8 @@ export async function collectInfrastructure(
       cluster = {
         nodes: [],
         pods: [],
+        pvcUsage: [],
+        ingresses: [],
         metricsServer: false,
         readAt,
         error: `Não foi possível ler o cluster pelo control plane ${controlPlane.host}: ${detail}`,
@@ -213,14 +255,31 @@ export async function collectInfrastructure(
     }
   }
 
+  // O disco por projeto vem do `du` dos volumes local-path em cada VPS (o
+  // summary do kubelet reporta o filesystem do nó, não o volume). Um mesmo PVC
+  // aparece só no nó onde vive; se dois lidos repetirem, fica o maior.
+  const pvcByName = new Map<string, PvcUsage>();
+  for (const node of nodeReads) {
+    for (const pvc of node.pvcUsage) {
+      const key = `${pvc.namespace}/${pvc.pvc}`;
+      const current = pvcByName.get(key);
+      if (!current || pvc.usedMiB > current.usedMiB) pvcByName.set(key, pvc);
+    }
+  }
+  cluster.pvcUsage = [...pvcByName.values()];
   const totals = computeTotals(nodeReads, cluster);
-  const consumers = rankConsumers(nodeReads, cluster);
+  const { repositories, totals: repositoryTotals } = buildRepositories(cluster.pods, cluster.pvcUsage, {
+    repositories: options.repositories ?? {},
+    hostRepositories: options.hostRepositories ?? {},
+    ingresses: cluster.ingresses,
+  });
   const snapshot: InfrastructureSnapshot = {
     readAt,
     nodes: nodeReads,
     cluster,
     totals,
-    consumers,
+    repositories,
+    repositoryTotals,
     recommendations: [],
     coverage: {
       nodesTotal: nodes.length,
@@ -293,6 +352,11 @@ if [ -z "$processes" ]; then
 fi
 printf '%s\\n' "$processes" | awk 'NF >= 4 { pid = $1; cpu = $3; rss = $4; $1 = ""; $2 = ""; $3 = ""; $4 = ""; name = $0; sub(/^ +/, "", name); printf "%s|%s|%s|%d\\n", pid, name, cpu, rss / 1024 }'
 echo "PROC_END"
+echo "PVCDISK_BEGIN"
+if [ -d /var/lib/rancher/k3s/storage ]; then
+  du -sk /var/lib/rancher/k3s/storage/pvc-* 2>/dev/null || true
+fi
+echo "PVCDISK_END"
 echo "SERVICES_BEGIN"
 systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk '{ print $1 }' | sed 's/\\.service$//' | head -n 24 || true
 echo "SERVICES_END"
@@ -310,11 +374,35 @@ echo "TOP_NODES_BEGIN"
 K top nodes --no-headers 2>/dev/null || true
 echo "TOP_NODES_END"
 echo "PODS_BEGIN"
-K get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"|"}{.metadata.name}{"|"}{.spec.nodeName}{"|"}{.status.phase}{"|"}{range .status.containerStatuses[*]}{.restartCount}{" "}{end}{"|"}{range .spec.containers[*]}{.resources.requests.cpu}{"/"}{.resources.requests.memory}{" "}{end}{"|"}{range .spec.containers[*]}{.resources.limits.cpu}{"/"}{.resources.limits.memory}{" "}{end}{"\\n"}{end}' 2>/dev/null || true
+K get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"|"}{.metadata.name}{"|"}{.spec.nodeName}{"|"}{.status.phase}{"|"}{range .status.containerStatuses[*]}{.restartCount}{" "}{end}{"|"}{range .spec.containers[*]}{.resources.requests.cpu}{"/"}{.resources.requests.memory}{" "}{end}{"|"}{range .spec.containers[*]}{.resources.limits.cpu}{"/"}{.resources.limits.memory}{" "}{end}{"|"}{.spec.containers[0].image}{"\\n"}{end}' 2>/dev/null || true
 echo "PODS_END"
 echo "TOP_PODS_BEGIN"
 K top pods -A --containers --no-headers 2>/dev/null || true
 echo "TOP_PODS_END"
+echo "INGHOST_BEGIN"
+K get ingress -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"|"}{.spec.rules[*].host}{"\\n"}{end}' 2>/dev/null || true
+echo "INGHOST_END"
+echo "PODSTATS_BEGIN"
+if command -v python3 >/dev/null 2>&1; then
+  for node in $(K get nodes -o name 2>/dev/null | cut -d/ -f2); do
+    K get --raw "/api/v1/nodes/$node/proxy/stats/summary" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for pod in data.get("pods") or []:
+    ref = pod.get("podRef") or {}
+    net = pod.get("network") or {}
+    namespace = ref.get("namespace") or ""
+    name = ref.get("name") or ""
+    if not namespace or not name:
+        continue
+    print("PODNET|%s|%s|%d|%d" % (namespace, name, net.get("rxBytes") or 0, net.get("txBytes") or 0))
+' || true
+  done
+fi
+echo "PODSTATS_END"
 echo "METRICS_DONE"`;
 }
 
@@ -335,6 +423,9 @@ export function parseNodeMetrics(
     .map(parseProcessLine)
     .filter((process): process is NodeProcessMetrics => process !== null)
     .slice(0, 6);
+  const pvcUsage = readSection(output, "PVCDISK")
+    .map(parsePvcLine)
+    .filter((entry): entry is PvcUsage => entry !== null);
   const services = readSection(output, "SERVICES")
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && /^[\w.@-]+$/.test(line))
@@ -370,6 +461,7 @@ export function parseNodeMetrics(
     disks,
     processes,
     services,
+    pvcUsage,
     readAt: context.readAt,
     error: null,
   };
@@ -428,19 +520,39 @@ export function parseClusterMetrics(output: string, readAt: string): ClusterInfr
     })
     .filter((node): node is ClusterNodeMetric => node !== null);
 
+  const networkByPod = new Map<string, { rx: number; tx: number }>();
+  for (const line of readSection(output, "PODSTATS")) {
+    const [kind, namespace, name, rx, tx] = line.trim().split("|");
+    if (kind === "PODNET" && namespace && name) {
+      networkByPod.set(`${namespace}/${name}`, { rx: toInteger(rx ?? ""), tx: toInteger(tx ?? "") });
+    }
+  }
+  const ingresses: ClusterIngress[] = readSection(output, "INGHOST")
+    .map((line) => {
+      const [namespace, hosts] = line.trim().split("|");
+      return namespace
+        ? { namespace, hosts: (hosts ?? "").split(/\s+/).filter(Boolean) }
+        : null;
+    })
+    .filter((entry): entry is ClusterIngress => entry !== null);
+
   const pods = readSection(output, "PODS")
     .map((line) => line.trimEnd())
     .filter(Boolean)
     .map((line): PodConsumption | null => {
-      const [namespace, name, node, phase, restarts, requests, limits] = line.split("|");
+      const [namespace, name, node, phase, restarts, requests, limits, image] = line.split("|");
       if (!namespace || !name) return null;
       const usage = usageByPod.get(`${namespace}/${name}`);
+      const network = networkByPod.get(`${namespace}/${name}`);
       return {
         namespace,
         name,
         node: node?.trim() ? node.trim() : null,
         phase: (phase ?? "").trim() || "Unknown",
+        image: (image ?? "").trim(),
         restarts: sumIntegers(restarts ?? ""),
+        networkRxBytes: network ? network.rx : null,
+        networkTxBytes: network ? network.tx : null,
         cpuMillis: usage ? usage.cpuMillis : null,
         memoryMiB: usage && usage.memoryMiB > 0 ? usage.memoryMiB : null,
         cpuRequestMillis: sumResourceTokens(requests ?? "", "cpu", cpuMillis),
@@ -454,6 +566,8 @@ export function parseClusterMetrics(output: string, readAt: string): ClusterInfr
   return {
     nodes,
     pods,
+    pvcUsage: [],
+    ingresses,
     metricsServer,
     readAt,
     error: completed ? null : "O control plane não devolveu o inventário completo do cluster.",
@@ -493,51 +607,156 @@ export function computeTotals(
   };
 }
 
-export function rankConsumers(
-  nodes: readonly NodeInfrastructure[],
-  cluster: ClusterInfrastructure,
-): ConsumptionRanking {
-  const allPods: ConsumptionEntry[] = cluster.pods.map((pod) => {
-    const usage = pod.cpuMillis !== null || pod.memoryMiB !== null;
-    return {
-      kind: "pod",
-      scope: pod.namespace,
-      label: pod.name,
-      node: pod.node,
-      cpuMillis: pod.cpuMillis ?? pod.cpuRequestMillis,
-      memoryMiB: pod.memoryMiB ?? pod.memoryRequestMiB,
-      source: usage ? "usage" : "request",
-    };
-  });
-  // Comparar uso medido com requisição declarada na mesma lista faria um pod
-  // ocioso com request alto aparecer acima de quem realmente consome. Quando
-  // existe uso medido, o ranking é só dele; a requisição é o plano B.
-  const measured = allPods.some((entry) => entry.source === "usage");
-  const pods = measured
-    ? allPods.filter((entry) => entry.source === "usage")
-    : allPods.filter((entry) => entry.source === "request");
-  const processes: ConsumptionEntry[] = nodes
-    .filter((node) => node.error === null)
-    .flatMap((node) => node.processes.map((process): ConsumptionEntry => ({
-      kind: "process",
-      scope: node.host,
-      label: process.command,
-      node: node.host,
-      cpuMillis: Math.round(process.cpuPercent * 10),
-      memoryMiB: Math.round(process.memoryMiB),
-      source: "process",
-    })));
+/**
+ * Agrupa pods por repositório do GitHub. A ordem de precedência é: mapa
+ * definido pelo usuário, repositório do projeto cujo Ingress aponta para o
+ * namespace, e por fim o repositório extraído da imagem (quando o dono já é
+ * conhecido no catálogo). Sem nenhuma dessas informações, o grupo é o próprio
+ * namespace e o nome do repositório fica em branco na tela.
+ */
+export function buildRepositories(
+  pods: readonly PodConsumption[],
+  pvcUsage: readonly PvcUsage[],
+  options: {
+    repositories?: Record<string, string>;
+    hostRepositories?: Record<string, string>;
+    ingresses?: readonly ClusterIngress[];
+  } = {},
+): { repositories: RepositoryConsumption[]; totals: RepositoryTotals } {
+  const explicit = options.repositories ?? {};
+  const hostRepositories = options.hostRepositories ?? {};
+  const knownOwners = new Set<string>();
+  for (const value of [...Object.values(explicit), ...Object.values(hostRepositories)]) {
+    const owner = value.split("/")[0];
+    if (owner) knownOwners.add(owner);
+  }
 
-  return {
-    cpu: [...pods, ...processes]
-      .filter((entry) => (entry.cpuMillis ?? 0) > 0)
-      .sort((left, right) => (right.cpuMillis ?? 0) - (left.cpuMillis ?? 0))
-      .slice(0, 8),
-    memory: [...pods, ...processes]
-      .filter((entry) => (entry.memoryMiB ?? 0) > 0)
-      .sort((left, right) => (right.memoryMiB ?? 0) - (left.memoryMiB ?? 0))
-      .slice(0, 8),
+  const podsByNamespace = new Map<string, PodConsumption[]>();
+  for (const pod of pods) {
+    const list = podsByNamespace.get(pod.namespace) ?? [];
+    list.push(pod);
+    podsByNamespace.set(pod.namespace, list);
+  }
+  const diskByNamespace = new Map<string, number>();
+  for (const pvc of pvcUsage) {
+    diskByNamespace.set(pvc.namespace, (diskByNamespace.get(pvc.namespace) ?? 0) + pvc.usedMiB);
+  }
+
+  const repositoryByNamespace = new Map<string, string>();
+  const namespaces = new Set<string>([...podsByNamespace.keys(), ...diskByNamespace.keys()]);
+  for (const namespace of namespaces) {
+    const mapped = explicit[namespace]?.trim();
+    if (mapped) {
+      repositoryByNamespace.set(namespace, mapped);
+      continue;
+    }
+    const fromIngress = (options.ingresses ?? [])
+      .filter((ingress) => ingress.namespace === namespace)
+      .flatMap((ingress) => ingress.hosts)
+      .map((host) => hostRepositories[host])
+      .find((value): value is string => Boolean(value));
+    if (fromIngress) {
+      repositoryByNamespace.set(namespace, fromIngress);
+      continue;
+    }
+    const inferred = inferRepository(podsByNamespace.get(namespace) ?? [], knownOwners);
+    if (inferred) repositoryByNamespace.set(namespace, inferred);
+  }
+
+  const groups = new Map<string, RepositoryConsumption>();
+  for (const namespace of namespaces) {
+    const repository = repositoryByNamespace.get(namespace) ?? null;
+    const key = repository ?? `namespace:${namespace}`;
+    const group = groups.get(key) ?? {
+      key,
+      repository,
+      namespaces: [],
+      pods: [],
+      totals: emptyRepositoryTotals(),
+      shares: { cpu: null, memory: null, disk: null, networkRx: null, networkTx: null },
+      podsWithoutMetrics: 0,
+    };
+    if (!group.namespaces.includes(namespace)) group.namespaces.push(namespace);
+    group.pods.push(...(podsByNamespace.get(namespace) ?? []));
+    groups.set(key, group);
+  }
+
+  const repositories = [...groups.values()];
+  for (const repository of repositories) {
+    repository.namespaces.sort();
+    repository.pods.sort((left, right) => (right.cpuMillis ?? -1) - (left.cpuMillis ?? -1));
+    repository.podsWithoutMetrics = repository.pods.filter(
+      (pod) => pod.cpuMillis === null && pod.memoryMiB === null,
+    ).length;
+    const disk = repository.namespaces
+      .map((namespace) => diskByNamespace.get(namespace))
+      .filter((value): value is number => value !== undefined);
+    repository.totals = {
+      cpuMillis: sumKnown(repository.pods.map((pod) => pod.cpuMillis)),
+      memoryMiB: sumKnown(repository.pods.map((pod) => pod.memoryMiB)),
+      diskMiB: disk.length > 0 ? disk.reduce((total, value) => total + value, 0) : null,
+      networkRxBytes: sumKnown(repository.pods.map((pod) => pod.networkRxBytes)),
+      networkTxBytes: sumKnown(repository.pods.map((pod) => pod.networkTxBytes)),
+    };
+  }
+
+  const totals: RepositoryTotals = {
+    cpuMillis: sumKnown(repositories.map((repository) => repository.totals.cpuMillis)),
+    memoryMiB: sumKnown(repositories.map((repository) => repository.totals.memoryMiB)),
+    diskMiB: sumKnown(repositories.map((repository) => repository.totals.diskMiB)),
+    networkRxBytes: sumKnown(repositories.map((repository) => repository.totals.networkRxBytes)),
+    networkTxBytes: sumKnown(repositories.map((repository) => repository.totals.networkTxBytes)),
   };
+
+  for (const repository of repositories) {
+    repository.shares = {
+      cpu: shareOf(repository.totals.cpuMillis, totals.cpuMillis),
+      memory: shareOf(repository.totals.memoryMiB, totals.memoryMiB),
+      disk: shareOf(repository.totals.diskMiB, totals.diskMiB),
+      networkRx: shareOf(repository.totals.networkRxBytes, totals.networkRxBytes),
+      networkTx: shareOf(repository.totals.networkTxBytes, totals.networkTxBytes),
+    };
+  }
+
+  repositories.sort((left, right) =>
+    (right.totals.cpuMillis ?? -1) - (left.totals.cpuMillis ?? -1) ||
+    (right.totals.memoryMiB ?? -1) - (left.totals.memoryMiB ?? -1) ||
+    left.key.localeCompare(right.key));
+  return { repositories, totals };
+}
+
+function emptyRepositoryTotals(): RepositoryTotals {
+  return { cpuMillis: null, memoryMiB: null, diskMiB: null, networkRxBytes: null, networkTxBytes: null };
+}
+
+function sumKnown(values: ReadonlyArray<number | null>): number | null {
+  const known = values.filter((value): value is number => value !== null && Number.isFinite(value));
+  return known.length > 0 ? known.reduce((total, value) => total + value, 0) : null;
+}
+
+function shareOf(value: number | null, total: number | null): number | null {
+  if (value === null || total === null || total <= 0) return null;
+  return Math.round((value / total) * 1000) / 10;
+}
+
+/**
+ * Extrai `owner/projeto` de imagens com registry explícito (ex.:
+ * `ghcr.io/teintinu/hazardd:v1`). Só aceita donos já conhecidos pelo catálogo
+ * ou por um mapeamento manual: assim `quay.io/jetstack/...` não vira "projeto".
+ */
+function inferRepository(pods: readonly PodConsumption[], knownOwners: ReadonlySet<string>): string | null {
+  if (knownOwners.size === 0) return null;
+  const counts = new Map<string, number>();
+  for (const pod of pods) {
+    const match = pod.image.match(/^[a-z0-9-]+(?:\.[a-z0-9-]+)+\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?::[^/]+)?$/);
+    const owner = match?.[1];
+    const name = match?.[2];
+    if (!owner || !name || !knownOwners.has(owner)) continue;
+    const key = `${owner}/${name}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const ranked = [...counts.entries()].sort((left, right) => right[1] - left[1]);
+  return ranked[0]?.[0] ?? null;
 }
 
 export function analyzeInfrastructure(snapshot: InfrastructureSnapshot): Optimization[] {
@@ -763,14 +982,17 @@ export function analyzeInfrastructure(snapshot: InfrastructureSnapshot): Optimiz
     );
   }
 
-  const topPod = snapshot.consumers.cpu.find((entry) => entry.kind === "pod");
+  const allPods = snapshot.repositories.flatMap((repository) => repository.pods);
+  const topPod = allPods
+    .filter((pod) => pod.cpuMillis !== null)
+    .sort((left, right) => (right.cpuMillis ?? 0) - (left.cpuMillis ?? 0))[0];
   const totalCpuMillis = snapshot.totals.cpuCores * 1000;
-  if (topPod && topPod.cpuMillis !== null && totalCpuMillis > 0 && topPod.source === "usage" && topPod.cpuMillis >= totalCpuMillis * 0.5) {
+  if (topPod && topPod.cpuMillis !== null && totalCpuMillis > 0 && topPod.cpuMillis >= totalCpuMillis * 0.5) {
     add(
-      `pod-cpu-share:${topPod.scope}/${topPod.label}`,
+      `pod-cpu-share:${topPod.namespace}/${topPod.name}`,
       "info",
-      `${topPod.scope}/${topPod.label}`,
-      `${topPod.label} concentra o CPU do cluster`,
+      `${topPod.namespace}/${topPod.name}`,
+      `${topPod.name} concentra o CPU do cluster`,
       `O pod consome ${topPod.cpuMillis}m, metade ou mais de toda a CPU disponível (${Math.round(totalCpuMillis)}m).`,
       "Verifique se esse serviço é o esperado no topo e se cabe dividir carga ou réplica; um único pod no limite derruba a latência dos demais.",
     );
@@ -811,6 +1033,7 @@ function unavailableNode(
     disks: [],
     processes: [],
     services: [],
+    pvcUsage: [],
     readAt,
     error,
   };
@@ -830,6 +1053,20 @@ function parseDiskLine(line: string): NodeDiskMetrics | null {
     availableGiB: toInteger(available ?? ""),
     usagePercent: percent(usedGiB, totalGiB),
   };
+}
+
+function parsePvcLine(line: string): PvcUsage | null {
+  const separator = line.indexOf("\t");
+  if (separator < 0) return null;
+  const sizeKiB = toInteger(line.slice(0, separator));
+  const path = line.slice(separator + 1).trim();
+  const base = path.split("/").pop() ?? "";
+  // local-path nomeia o diretório como pvc-<uuid>_<namespace>_<nome-do-pvc>.
+  const parts = base.split("_");
+  const namespace = parts[1];
+  const pvc = parts.slice(2).join("_");
+  if (!namespace || !pvc) return null;
+  return { namespace, pvc, usedMiB: Math.round(sizeKiB / 1024) };
 }
 
 function parseProcessLine(line: string): NodeProcessMetrics | null {

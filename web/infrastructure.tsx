@@ -3,11 +3,13 @@ import {
   Activity,
   AlertCircle,
   Check,
+  ChevronRight,
   Cpu,
   Database,
   HardDrive,
   LoaderCircle,
   MemoryStick,
+  Pencil,
   RefreshCw,
   Server,
   ShieldAlert,
@@ -15,11 +17,11 @@ import {
 } from "lucide-react";
 import type {
   ClusterNodeMetric,
-  ConsumptionEntry,
   InfrastructureSnapshot,
   NodeInfrastructure,
   Optimization,
   PodConsumption,
+  RepositoryConsumption,
 } from "../src/infrastructure.ts";
 
 interface InfrastructureResponse {
@@ -48,7 +50,10 @@ export function InfrastructureSection() {
     busyRef.current = true;
     if (mode === "manual") setRefreshing(true);
     try {
-      const response = await fetch("/api/cluster/infrastructure", { cache: "no-store" });
+      const endpoint = mode === "manual"
+        ? "/api/cluster/infrastructure?refresh=1"
+        : "/api/cluster/infrastructure";
+      const response = await fetch(endpoint, { cache: "no-store" });
       const body = await response.json().catch(() => ({})) as InfrastructureResponse;
       setLastAttemptAt(new Date().toISOString());
       if (!response.ok || !body.snapshot) {
@@ -164,22 +169,7 @@ export function InfrastructureSection() {
               </div>
             </section>
 
-            <section className="grid gap-4 lg:grid-cols-2">
-              <Consumers
-                title="Serviços que mais usam CPU"
-                icon={<Cpu size={16} className="text-sky-300" />}
-                entries={snapshot.consumers.cpu}
-                metric="cpu"
-                metricsServer={snapshot.coverage.metricsServer}
-              />
-              <Consumers
-                title="Serviços que mais usam memória"
-                icon={<MemoryStick size={16} className="text-violet-300" />}
-                entries={snapshot.consumers.memory}
-                metric="memory"
-                metricsServer={snapshot.coverage.metricsServer}
-              />
-            </section>
+            <Repositories snapshot={snapshot} onMapped={() => void load("manual")} />
 
             <ClusterNodes
               nodes={snapshot.cluster.nodes}
@@ -412,71 +402,295 @@ function Meter({ percent, className = "" }: { percent: number; className?: strin
   );
 }
 
-function Consumers({
-  title,
-  icon,
-  entries,
-  metric,
-  metricsServer,
+function Repositories({
+  snapshot,
+  onMapped,
 }: {
-  title: string;
-  icon: React.ReactNode;
-  entries: ConsumptionEntry[];
-  metric: "cpu" | "memory";
-  metricsServer: boolean;
+  snapshot: InfrastructureSnapshot;
+  onMapped: () => void;
 }) {
-  const max = Math.max(1, ...entries.map((entry) => (metric === "cpu" ? entry.cpuMillis ?? 0 : entry.memoryMiB ?? 0)));
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const totals = snapshot.repositoryTotals;
+  const repositories = snapshot.repositories;
+
+  const save = async (namespaces: string[]) => {
+    const value = draft.trim();
+    if (!value) {
+      setError("Informe owner/projeto, por exemplo teintinu/pekwaab.");
+      return;
+    }
+    setSaving(true);
+    setError("");
+    try {
+      for (const namespace of namespaces) {
+        const response = await fetch("/api/infrastructure/repositories", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ namespace, repository: value }),
+        });
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({})) as { error?: string };
+          throw new Error(body.error ?? "Não foi possível salvar o repositório.");
+        }
+      }
+      setEditing(null);
+      setDraft("");
+      onMapped();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Não foi possível salvar o repositório.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <section className="rounded-2xl border border-slate-800/90 bg-slate-900/55 shadow-lg shadow-black/10">
-      <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 px-5 py-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 px-5 py-4 sm:px-6">
         <div className="flex items-center gap-2">
-          {icon}
-          <h2 className="text-sm font-semibold">{title}</h2>
+          <Database size={16} className="text-emerald-300" />
+          <h2 className="text-sm font-semibold">Consumo por repositório</h2>
+          <span className="rounded-md border border-slate-700/80 bg-slate-800/70 px-2 py-0.5 text-xs tabular-nums text-slate-400">
+            {repositories.length}
+          </span>
         </div>
-        <span className="text-[10px] uppercase tracking-[0.12em] text-slate-600">
-          {metricsServer ? "uso medido" : "requisição declarada"}
-        </span>
+        <p className="text-[10px] uppercase tracking-[0.12em] text-slate-600">
+          rede ↓ download ↑ upload (desde o start) · {snapshot.coverage.metricsServer ? "uso medido" : "requisição declarada"}
+        </p>
       </div>
-      {entries.length === 0 ? (
+
+      {error ? (
+        <p className="border-b border-rose-400/20 bg-rose-400/5 px-5 py-2 text-xs text-rose-200">{error}</p>
+      ) : null}
+
+      {repositories.length === 0 ? (
         <p className="px-5 py-8 text-center text-xs text-slate-500">
-          {metricsServer ? "Nenhum consumo medido acima de zero." : "Sem metrics-server e sem requisições declaradas."}
+          Nenhum pod com consumo identificado nesta leitura.
         </p>
       ) : (
-        <ol className="divide-y divide-slate-800/60">
-          {entries.map((entry, index) => {
-            const amount = metric === "cpu" ? entry.cpuMillis ?? 0 : entry.memoryMiB ?? 0;
-            return (
-              <li key={`${entry.kind}-${entry.scope}-${entry.label}-${index}`} className="px-5 py-3">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <p className="truncate text-xs font-medium text-slate-200">
-                      <span className="mr-1.5 tabular-nums text-slate-600">{index + 1}.</span>
-                      {entry.label}
-                    </p>
-                    <p className="mt-0.5 truncate text-[10px] text-slate-500">
-                      {entry.kind === "pod" ? `pod em ${entry.scope}` : `processo em ${entry.scope}`}
-                      {entry.node && entry.kind === "pod" ? ` · ${entry.node}` : ""}
-                    </p>
-                  </div>
-                  <div className="shrink-0 text-right">
-                    <p className="text-xs font-medium tabular-nums text-slate-200">
-                      {metric === "cpu" ? `${Math.round(amount)} m` : formatMiB(amount)}
-                    </p>
-                    <p className="text-[10px] text-slate-600">
-                      {entry.source === "usage" ? "uso" : entry.source === "request" ? "requisição" : "processo"}
-                    </p>
-                  </div>
-                </div>
-                <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-slate-800">
-                  <div className="h-full rounded-full bg-sky-400/70" style={{ width: `${Math.max(2, (amount / max) * 100)}%` }} />
-                </div>
-              </li>
-            );
-          })}
-        </ol>
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-240 border-collapse text-left text-xs">
+            <thead>
+              <tr className="border-b border-slate-800/70 bg-slate-950/25 text-[10px] uppercase tracking-[0.14em] text-slate-500">
+                <th className="px-5 py-3">Repositório</th>
+                <th className="px-4 py-3">CPU</th>
+                <th className="px-4 py-3">Memória</th>
+                <th className="px-4 py-3">Disco (PVC)</th>
+                <th className="px-4 py-3">Rede (desde o start)</th>
+                <th className="px-4 py-3 text-right">Pods</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/60">
+              {repositories.map((repository) => {
+                const open = expanded === repository.key;
+                const mapping = editing === repository.key;
+                return (
+                  <React.Fragment key={repository.key}>
+                    <tr
+                      className={`cursor-pointer transition hover:bg-slate-900/70 ${open ? "bg-slate-900/60" : ""}`}
+                      onClick={() => setExpanded(open ? null : repository.key)}
+                      aria-expanded={open}
+                    >
+                      <td className="px-5 py-3">
+                        <div className="flex items-start gap-2">
+                          <ChevronRight
+                            size={14}
+                            className={`mt-0.5 shrink-0 text-slate-500 transition ${open ? "rotate-90" : ""}`}
+                          />
+                          <div className="min-w-0">
+                            {mapping ? (
+                              <div className="flex flex-wrap items-center gap-2" onClick={(event) => event.stopPropagation()}>
+                                <input
+                                  autoFocus
+                                  value={draft}
+                                  onChange={(event) => setDraft(event.currentTarget.value)}
+                                  onKeyDown={(event) => {
+                                    if (event.key === "Enter") void save(repository.namespaces);
+                                    if (event.key === "Escape") { setEditing(null); setDraft(""); }
+                                  }}
+                                  placeholder="owner/projeto"
+                                  aria-label="Repositório do grupo"
+                                  className="w-52 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 outline-none focus:border-emerald-400/60"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  onClick={() => void save(repository.namespaces)}
+                                  className="rounded-md bg-emerald-400 px-2 py-1 text-[11px] font-semibold text-slate-950 disabled:opacity-60"
+                                >
+                                  {saving ? "Salvando..." : "Salvar"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => { setEditing(null); setDraft(""); }}
+                                  className="rounded-md border border-slate-700 px-2 py-1 text-[11px] text-slate-300"
+                                >
+                                  Cancelar
+                                </button>
+                              </div>
+                            ) : (
+                              <>
+                                <p className="truncate font-medium text-slate-200">
+                                  {repository.repository ?? repository.namespaces.join(", ")}
+                                </p>
+                                <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500">
+                                  <span className="truncate">
+                                    {repository.repository
+                                      ? `namespace ${repository.namespaces.join(", ")}`
+                                      : "repositório não identificado"}
+                                    {repository.podsWithoutMetrics > 0
+                                      ? ` · ${repository.podsWithoutMetrics} pod(s) sem métricas`
+                                      : ""}
+                                  </span>
+                                  {!repository.repository ? (
+                                    <button
+                                      type="button"
+                                      onClick={(event) => {
+                                        event.stopPropagation();
+                                        setEditing(repository.key);
+                                        setDraft("");
+                                        setError("");
+                                      }}
+                                      className="inline-flex items-center gap-1 rounded border border-slate-700 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800"
+                                    >
+                                      <Pencil size={10} /> definir
+                                    </button>
+                                  ) : null}
+                                </p>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <MetricCell value={repository.totals.cpuMillis} share={repository.shares.cpu} format={formatCpuMillis} />
+                      </td>
+                      <td className="px-4 py-3">
+                        <MetricCell value={repository.totals.memoryMiB} share={repository.shares.memory} format={formatMiB} />
+                      </td>
+                      <td className="px-4 py-3">
+                        <MetricCell value={repository.totals.diskMiB} share={repository.shares.disk} format={formatDisk} />
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="space-y-0.5 tabular-nums">
+                          <p className="text-slate-300">↓ {formatBytes(repository.totals.networkRxBytes)} <ShareText value={repository.shares.networkRx} /></p>
+                          <p className="text-slate-400">↑ {formatBytes(repository.totals.networkTxBytes)} <ShareText value={repository.shares.networkTx} /></p>
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums text-slate-300">{repository.pods.length}</td>
+                    </tr>
+                    {open ? (
+                      <tr>
+                        <td colSpan={6} className="bg-slate-950/40 px-5 py-4">
+                          {!repository.repository ? (
+                            <div className="mb-3 flex flex-wrap items-center gap-2 text-[11px] text-slate-400" onClick={(event) => event.stopPropagation()}>
+                              <span>Sem repositório conhecido para este grupo.</span>
+                              <button
+                                type="button"
+                                onClick={() => { setEditing(repository.key); setDraft(""); setError(""); }}
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
+                              >
+                                <Pencil size={11} /> Definir repositório
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="mb-3 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                              <span>{repository.repository}</span>
+                              <button
+                                type="button"
+                                onClick={() => { setEditing(repository.key); setDraft(repository.repository ?? ""); setError(""); }}
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                              >
+                                <Pencil size={11} /> Alterar
+                              </button>
+                            </div>
+                          )}
+                          <table className="w-full border-collapse text-left text-[11px]">
+                            <thead>
+                              <tr className="text-[10px] uppercase tracking-[0.12em] text-slate-600">
+                                <th className="py-1.5 pr-4">Pod</th>
+                                <th className="py-1.5 pr-4">CPU</th>
+                                <th className="py-1.5 pr-4">Memória</th>
+                                <th className="py-1.5 pr-4">Rede</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800/50">
+                              {repository.pods.map((pod) => (
+                                <tr key={`${pod.namespace}/${pod.name}`}>
+                                  <td className="py-1.5 pr-4">
+                                    <p className="text-slate-300">{pod.name}</p>
+                                    <p className="text-[10px] text-slate-600">{pod.namespace}{pod.node ? ` · ${pod.node}` : ""}</p>
+                                  </td>
+                                  <td className="py-1.5 pr-4 tabular-nums text-slate-300">
+                                    {formatCpuMillis(pod.cpuMillis)} <ShareText value={share(pod.cpuMillis, totals.cpuMillis)} />
+                                  </td>
+                                  <td className="py-1.5 pr-4 tabular-nums text-slate-300">
+                                    {formatMiB(pod.memoryMiB)} <ShareText value={share(pod.memoryMiB, totals.memoryMiB)} />
+                                  </td>
+                                  <td className="py-1.5 pr-4 tabular-nums text-slate-400">
+                                    ↓ {formatBytes(pod.networkRxBytes)} <ShareText value={share(pod.networkRxBytes, totals.networkRxBytes)} />
+                                    <span className="mx-1 text-slate-700">·</span>
+                                    ↑ {formatBytes(pod.networkTxBytes)} <ShareText value={share(pod.networkTxBytes, totals.networkTxBytes)} />
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                          <p className="mt-3 text-[10px] leading-relaxed text-slate-600">
+                            Percentuais em relação ao total de todos os repositórios. Disco é o uso real dos volumes
+                            persistentes (local-path); rede é o acumulado desde o início de cada pod.
+                          </p>
+                        </td>
+                      </tr>
+                    ) : null}
+                  </React.Fragment>
+                );
+              })}
+            </tbody>
+            <tfoot>
+              <tr className="border-t border-slate-700/80 bg-slate-950/40 text-[11px]">
+                <td className="px-5 py-3 font-medium text-slate-300">Total dos repositórios</td>
+                <td className="px-4 py-3 tabular-nums text-slate-200">{formatCpuMillis(totals.cpuMillis)}</td>
+                <td className="px-4 py-3 tabular-nums text-slate-200">{formatMiB(totals.memoryMiB)}</td>
+                <td className="px-4 py-3 tabular-nums text-slate-200">{formatDisk(totals.diskMiB)}</td>
+                <td className="px-4 py-3 tabular-nums text-slate-200">
+                  <p>↓ {formatBytes(totals.networkRxBytes)}</p>
+                  <p className="text-slate-400">↑ {formatBytes(totals.networkTxBytes)}</p>
+                </td>
+                <td className="px-4 py-3 text-right tabular-nums text-slate-200">
+                  {repositories.reduce((total, repository) => total + repository.pods.length, 0)}
+                </td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
       )}
     </section>
   );
+}
+
+function MetricCell({
+  value,
+  share,
+  format,
+}: {
+  value: number | null;
+  share: number | null;
+  format: (value: number | null) => string;
+}) {
+  return (
+    <div className="tabular-nums">
+      <p className="text-slate-300">{format(value)}</p>
+      <p className="text-[10px] text-slate-600">{share === null ? "—" : `${formatPercent(share)} do total`}</p>
+    </div>
+  );
+}
+
+function ShareText({ value }: { value: number | null }) {
+  return <span className="text-[10px] text-slate-600">{value === null ? "" : `${formatPercent(value)}`}</span>;
 }
 
 function ClusterNodes({
@@ -605,13 +819,38 @@ function formatGiB(value: number): string {
   return `${value.toFixed(value >= 100 ? 0 : 1)} GiB`;
 }
 
-function formatMiB(value: number): string {
+function formatMiB(value: number | null): string {
+  if (value === null) return "—";
   if (value >= 1024) return `${(value / 1024).toFixed(1)} GiB`;
   return `${Math.round(value)} MiB`;
 }
 
 function plural(value: number, singular: string, pluralForm: string): string {
   return `${value} ${value === 1 ? singular : pluralForm}`;
+}
+
+function formatCpuMillis(value: number | null): string {
+  if (value === null) return "—";
+  return value >= 1000 ? `${(value / 1000).toFixed(1)} cores` : `${Math.round(value)} m`;
+}
+
+function formatDisk(value: number | null): string {
+  if (value === null) return "—";
+  if (value > 0 && value < 1) return "< 1 MiB";
+  return formatMiB(value);
+}
+
+function formatBytes(value: number | null): string {
+  if (value === null) return "—";
+  if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(1)} GiB`;
+  if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(1)} MiB`;
+  if (value >= 1024) return `${(value / 1024).toFixed(1)} KiB`;
+  return `${Math.round(value)} B`;
+}
+
+function share(value: number | null, total: number | null): number | null {
+  if (value === null || total === null || total <= 0) return null;
+  return Math.round((value / total) * 1000) / 10;
 }
 
 function formatNumber(value: number): string {

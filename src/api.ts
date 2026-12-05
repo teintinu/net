@@ -242,13 +242,41 @@ export function createApiHandler(
   let infrastructureCache: { snapshot: InfrastructureSnapshot; expiresAt: number } | null = null;
   let infrastructureInFlight: Promise<InfrastructureSnapshot> | null = null;
   const infrastructureCacheMs = 15_000;
-  const infrastructureSnapshot = async (): Promise<InfrastructureSnapshot> => {
-    if (infrastructureCache && infrastructureCache.expiresAt > Date.now()) {
+  const infrastructureRepositoryMap = (): Record<string, string> => {
+    const raw = inventory.getSetting("infrastructure-repositories");
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const map: Record<string, string> = {};
+      for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof value === "string" && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value)) map[key] = value;
+      }
+      return map;
+    } catch {
+      return {};
+    }
+  };
+  const infrastructureHostRepositories = (): Record<string, string> => {
+    const map: Record<string, string> = {};
+    for (const project of inventory.listProjects()) {
+      if (!project.repoUrl) continue;
+      const match = project.repoUrl.match(/github\.com[/:]([^/]+)\/([^/#?]+)/i);
+      if (!match?.[1] || !match[2]) continue;
+      map[project.hostname] = `${match[1]}/${match[2].replace(/\.git$/i, "")}`;
+    }
+    return map;
+  };
+  const infrastructureSnapshot = async (refresh = false): Promise<InfrastructureSnapshot> => {
+    if (!refresh && infrastructureCache && infrastructureCache.expiresAt > Date.now()) {
       return infrastructureCache.snapshot;
     }
     if (infrastructureInFlight) return infrastructureInFlight;
     const nodes = inventory.listNodes();
-    infrastructureInFlight = readInfrastructure(nodes)
+    infrastructureInFlight = readInfrastructure(nodes, {
+      repositories: infrastructureRepositoryMap(),
+      hostRepositories: infrastructureHostRepositories(),
+    })
       .then((snapshot) => {
         infrastructureCache = { snapshot, expiresAt: Date.now() + infrastructureCacheMs };
         return snapshot;
@@ -489,8 +517,26 @@ export function createApiHandler(
             recovery: "Adicione o control plane do cluster na tabela de nós; a leitura de CPU, memória, disco e pods é feita por SSH e pelo kubectl nele.",
           }, 409);
         }
-        const snapshot = await infrastructureSnapshot();
+        const snapshot = await infrastructureSnapshot(url.searchParams.get("refresh") === "1");
         return json({ snapshot });
+      }
+
+      if (url.pathname === "/api/infrastructure/repositories" && request.method === "PUT") {
+        const body = await readJson(request);
+        const namespace = typeof body.namespace === "string" ? body.namespace.trim() : "";
+        const repository = typeof body.repository === "string" ? body.repository.trim() : "";
+        if (!namespace || namespace.length > 253) {
+          return json({ error: "Informe o namespace do grupo." }, 400);
+        }
+        if (repository && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) {
+          return json({ error: "Use owner/projeto, por exemplo teintinu/pekwaab." }, 400);
+        }
+        const map = infrastructureRepositoryMap();
+        if (repository) map[namespace] = repository;
+        else delete map[namespace];
+        inventory.setSetting("infrastructure-repositories", JSON.stringify(map));
+        infrastructureCache = null;
+        return json({ repositories: map });
       }
 
       if (url.pathname === "/api/cluster/workloads" && request.method === "GET") {

@@ -6,8 +6,8 @@ import {
   cpuMillis,
   parseClusterMetrics,
   parseNodeMetrics,
+  buildRepositories,
   percent,
-  rankConsumers,
   toMiB,
   type InfrastructureSnapshot,
 } from "../src/infrastructure.ts";
@@ -51,6 +51,9 @@ PROC_BEGIN
 1234|k3s-server|45.2|1172
 77|postgres|12.5|512
 PROC_END
+PVCDISK_BEGIN
+1048576	/var/lib/rancher/k3s/storage/pvc-abc_net_manager-data
+PVCDISK_END
 SERVICES_BEGIN
 k3s
 bind9
@@ -73,6 +76,13 @@ TOP_PODS_BEGIN
 net manager-1 app 120m 300Mi
 net crashed app 0 0
 TOP_PODS_END
+INGHOST_BEGIN
+net|net.teintinu.com
+INGHOST_END
+PODSTATS_BEGIN
+PODNET|net|manager-1|1024|2048
+PODDISK|net|manager-data|104857600
+PODSTATS_END
 METRICS_DONE`;
 
 describe("infrastructure node metrics", () => {
@@ -97,6 +107,7 @@ describe("infrastructure node metrics", () => {
     ]);
     expect(node.processes[0]).toEqual({ pid: 1234, command: "k3s-server", cpuPercent: 45.2, memoryMiB: 1172 });
     expect(node.services).toEqual(["k3s", "bind9"]);
+    expect(node.pvcUsage).toEqual([{ namespace: "net", pvc: "manager-data", usedMiB: 1024 }]);
   });
 
   test("keeps a failed read explicit instead of returning zeros", () => {
@@ -136,6 +147,8 @@ describe("infrastructure cluster metrics", () => {
     expect(cluster.pods[0]).toMatchObject({
       namespace: "net",
       name: "manager-1",
+      networkRxBytes: 1024,
+      networkTxBytes: 2048,
       node: "vps1",
       phase: "Running",
       restarts: 0,
@@ -146,6 +159,7 @@ describe("infrastructure cluster metrics", () => {
       cpuLimitMillis: 250,
       memoryLimitMiB: 256,
     });
+    expect(cluster.ingresses).toEqual([{ namespace: "net", hosts: ["net.teintinu.com"] }]);
     expect(cluster.pods[1]).toMatchObject({
       name: "crashed",
       restarts: 7,
@@ -182,7 +196,8 @@ describe("infrastructure analysis", () => {
       nodes,
       cluster,
       totals: computeTotals(nodes, cluster),
-      consumers: { cpu: [], memory: [] },
+      repositories: [],
+      repositoryTotals: { cpuMillis: null, memoryMiB: null, diskMiB: null, networkRxBytes: null, networkTxBytes: null },
       recommendations: [],
       coverage: {
         nodesTotal: 1,
@@ -226,6 +241,8 @@ describe("infrastructure analysis", () => {
     broken.cluster = {
       nodes: [],
       pods: [],
+      pvcUsage: [],
+      ingresses: [],
       metricsServer: false,
       readAt,
       error: "Não foi possível ler o cluster pelo control plane vps1: timeout",
@@ -249,6 +266,9 @@ describe("infrastructure analysis", () => {
       name: "manager-1",
       node: "vps1",
       phase: "Running",
+      image: "",
+      networkRxBytes: null,
+      networkTxBytes: null,
       restarts: 0,
       cpuMillis: 120,
       memoryMiB: 300,
@@ -275,7 +295,9 @@ describe("infrastructure collection", () => {
     expect(snapshot.nodes.every((node) => node.error === null)).toBe(true);
     expect(snapshot.cluster.pods).toHaveLength(2);
     expect(snapshot.totals.memoryTotalMiB).toBe(16000);
-    expect(snapshot.consumers.cpu[0]?.label).toBe("k3s-server");
+    expect(snapshot.repositories[0]?.namespaces).toEqual(["net"]);
+    expect(snapshot.repositoryTotals.cpuMillis).toBe(120);
+    expect(snapshot.repositoryTotals.diskMiB).toBe(1024);
     expect(snapshot.coverage.nodesRead).toBe(2);
   });
 
@@ -371,14 +393,18 @@ METRICS_DONE`, readAt);
       nodes,
       cluster,
       totals: computeTotals(nodes, cluster),
-      consumers: { cpu: [], memory: [] },
+      repositories: [],
+      repositoryTotals: { cpuMillis: null, memoryMiB: null, diskMiB: null, networkRxBytes: null, networkTxBytes: null },
       recommendations: [],
       coverage: { nodesTotal: 1, nodesRead: 1, nodesFailed: 0, metricsServer: true, errors: [] },
     };
-    const ranking = rankConsumers(snapshot.nodes, snapshot.cluster);
+    const { repositories, totals } = buildRepositories(snapshot.cluster.pods, snapshot.cluster.pvcUsage);
 
-    expect(ranking.cpu.find((entry) => entry.label === "manager-1")?.source).toBe("usage");
-    expect(ranking.cpu.some((entry) => entry.label === "teste")).toBe(false);
+    expect(repositories).toHaveLength(1);
+    expect(repositories[0]?.namespaces).toEqual(["net"]);
+    expect(repositories[0]?.totals.cpuMillis).toBe(5);
+    expect(repositories[0]?.shares.cpu).toBe(100);
+    expect(totals.cpuMillis).toBe(5);
   });
 
   test("avisa quando o metrics-server não devolve uso para um nó", () => {
@@ -402,11 +428,136 @@ METRICS_DONE`, readAt);
       nodes,
       cluster,
       totals: computeTotals(nodes, cluster),
-      consumers: { cpu: [], memory: [] },
+      repositories: [],
+      repositoryTotals: { cpuMillis: null, memoryMiB: null, diskMiB: null, networkRxBytes: null, networkTxBytes: null },
       recommendations: [],
       coverage: { nodesTotal: 1, nodesRead: 1, nodesFailed: 0, metricsServer: true, errors: [] },
     };
 
     expect(analyzeInfrastructure(snapshot).some((entry) => entry.id === "node-metrics-missing")).toBe(true);
+  });
+});
+
+describe("consumo por repositório", () => {
+  const pod = (overrides: Partial<import("../src/infrastructure.ts").PodConsumption>) => ({
+    namespace: "net",
+    name: "pod-1",
+    node: "vps1",
+    phase: "Running",
+    image: "",
+    restarts: 0,
+    networkRxBytes: null as number | null,
+    networkTxBytes: null as number | null,
+    cpuMillis: null as number | null,
+    memoryMiB: null as number | null,
+    cpuRequestMillis: null as number | null,
+    memoryRequestMiB: null as number | null,
+    cpuLimitMillis: null as number | null,
+    memoryLimitMiB: null as number | null,
+    ...overrides,
+  });
+
+  test("sem mapeamento, agrupa pelo namespace e deixa o repositório em branco", () => {
+    const { repositories, totals } = buildRepositories([
+      pod({ name: "a", cpuMillis: 100, memoryMiB: 50 }),
+      pod({ name: "b", cpuMillis: 300, memoryMiB: 150 }),
+    ], []);
+
+    expect(repositories).toHaveLength(1);
+    expect(repositories[0]).toMatchObject({
+      repository: null,
+      namespaces: ["net"],
+      totals: { cpuMillis: 400, memoryMiB: 200 },
+    });
+    expect(repositories[0]?.shares.cpu).toBe(100);
+    expect(totals.cpuMillis).toBe(400);
+  });
+
+  test("usa o repositório do projeto publicado naquele namespace (Ingress)", () => {
+    const { repositories } = buildRepositories(
+      [pod({ name: "manager-1", cpuMillis: 10 })],
+      [],
+      {
+        hostRepositories: { "net.teintinu.com": "teintinu/knm" },
+        ingresses: [{ namespace: "net", hosts: ["net.teintinu.com"] }],
+      },
+    );
+
+    expect(repositories[0]).toMatchObject({
+      repository: "teintinu/knm",
+      namespaces: ["net"],
+    });
+  });
+
+  test("junta namespaces do mesmo repositório e divide os percentuais pelo total", () => {
+    const { repositories } = buildRepositories(
+      [
+        pod({ namespace: "pekwaab-alpha", name: "a", cpuMillis: 100, memoryMiB: 100 }),
+        pod({ namespace: "pekwaab-beta", name: "b", cpuMillis: 300, memoryMiB: 100 }),
+        pod({ namespace: "ecovila", name: "c", cpuMillis: 400 }),
+      ],
+      [],
+      {
+        repositories: {
+          "pekwaab-alpha": "teintinu/pekwaab",
+          "pekwaab-beta": "teintinu/pekwaab",
+          ecovila: "teintinu/ecovila",
+        },
+      },
+    );
+
+    const pekwaab = repositories.find((entry) => entry.repository === "teintinu/pekwaab")!;
+    expect(pekwaab.namespaces).toEqual(["pekwaab-alpha", "pekwaab-beta"]);
+    expect(pekwaab.totals.cpuMillis).toBe(400);
+    expect(pekwaab.shares.cpu).toBe(50);
+    expect(pekwaab.shares.memory).toBe(100);
+    expect(repositories.find((entry) => entry.repository === "teintinu/ecovila")?.shares.cpu).toBe(50);
+  });
+
+  test("infere o repositório da imagem apenas para donos já conhecidos", () => {
+    const { repositories } = buildRepositories(
+      [
+        pod({ namespace: "gps", name: "hazardd-1", image: "ghcr.io/teintinu/hazardd:v1", cpuMillis: 5 }),
+        pod({ namespace: "auth", name: "keycloak-1", image: "quay.io/keycloak/keycloak:26.0.7", cpuMillis: 5 }),
+      ],
+      [],
+      { repositories: { portal: "teintinu/cvv-mgp" } },
+    );
+
+    expect(repositories.find((entry) => entry.namespaces.includes("gps"))?.repository).toBe("teintinu/hazardd");
+    expect(repositories.find((entry) => entry.namespaces.includes("auth"))?.repository).toBeNull();
+  });
+
+  test("soma o uso real dos PVCs por namespace e a rede por repositório", () => {
+    const { repositories, totals } = buildRepositories(
+      [
+        pod({ namespace: "net", name: "manager", networkRxBytes: 1000, networkTxBytes: 500 }),
+        pod({ namespace: "auth", name: "keycloak", networkRxBytes: 3000, networkTxBytes: 1500 }),
+      ],
+      [
+        { namespace: "net", pvc: "manager-data", usedMiB: 200 },
+        { namespace: "auth", pvc: "keycloak-db", usedMiB: 600 },
+      ],
+      { repositories: { net: "teintinu/knm", auth: "teintinu/auth" } },
+    );
+
+    expect(repositories.find((entry) => entry.repository === "teintinu/knm")).toMatchObject({
+      totals: { diskMiB: 200, networkRxBytes: 1000, networkTxBytes: 500 },
+      shares: { disk: 25, networkRx: 25, networkTx: 25 },
+    });
+    expect(totals.diskMiB).toBe(800);
+    expect(totals.networkRxBytes).toBe(4000);
+  });
+
+  test("mantém o grupo visível quando o pod não tem métricas", () => {
+    const { repositories } = buildRepositories(
+      [pod({ namespace: "net", name: "sem-metricas", image: "kube-node-manager:runtime" })],
+      [],
+      {},
+    );
+
+    expect(repositories[0]?.podsWithoutMetrics).toBe(1);
+    expect(repositories[0]?.totals.cpuMillis).toBeNull();
+    expect(repositories[0]?.shares.cpu).toBeNull();
   });
 });
