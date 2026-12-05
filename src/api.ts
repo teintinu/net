@@ -261,6 +261,7 @@ export function createApiHandler(
     const nodes = inventory.listNodes();
     infrastructureInFlight = readInfrastructure(nodes, {
       hostRepositories: infrastructureHostRepositories(),
+      knownHosts: inventory.listProjects().map((project) => project.hostname),
     })
       .then((snapshot) => {
         infrastructureCache = { snapshot, expiresAt: Date.now() + infrastructureCacheMs };

@@ -508,7 +508,7 @@ describe("consumo por repositório", () => {
           cpuMillis: 100,
           memoryMiB: 100,
           repositoryUrl: "https://github.com/teintinu/pekwaab",
-          siteUrls: ["https://pekwaab.com"],
+          siteUrls: ["https://pekwaab.com", "https://alpha.pekwaab.com"],
         }),
         pod({
           namespace: "pekwaab-beta",
@@ -516,7 +516,7 @@ describe("consumo por repositório", () => {
           cpuMillis: 300,
           memoryMiB: 100,
           repositoryUrl: "https://github.com/teintinu/pekwaab",
-          siteUrls: ["https://beta.pekwaab.com"],
+          siteUrls: ["https://pekwaab.com", "https://beta.pekwaab.com"],
         }),
         pod({
           namespace: "ecovila",
@@ -598,5 +598,106 @@ describe("consumo por repositório", () => {
     expect(repositories[0]?.podsWithoutMetrics).toBe(1);
     expect(repositories[0]?.totals.cpuMillis).toBeNull();
     expect(repositories[0]?.shares.cpu).toBeNull();
+  });
+});
+
+describe("serviço agrupado pela URL principal inferida", () => {
+  const pod = (namespace: string, name: string, cpuMillis: number) => ({
+    namespace,
+    name,
+    node: "vps1",
+    phase: "Running",
+    image: "",
+    restarts: 0,
+    networkRxBytes: null as number | null,
+    networkTxBytes: null as number | null,
+    repositoryUrl: null as string | null,
+    siteUrls: [] as string[],
+    cpuMillis,
+    memoryMiB: null as number | null,
+    cpuRequestMillis: null as number | null,
+    memoryRequestMiB: null as number | null,
+    cpuLimitMillis: null as number | null,
+    memoryLimitMiB: null as number | null,
+  });
+
+  test("junta pekwaab, alpha, beta e kpi sob pekwaab.com", () => {
+    const { repositories } = buildRepositories(
+      [pod("pekwaab", "kpi", 10), pod("pekwaab-alpha", "web", 20), pod("pekwaab-beta", "web", 30), pod("net", "manager", 5)],
+      [],
+      {
+        ingresses: [
+          { namespace: "pekwaab", hosts: ["kpi.pekwaab.info"] },
+          { namespace: "pekwaab", hosts: ["app.pekwaab.com", "pekwaab.com", "www.pekwaab.org", "pekwaab.info"] },
+          { namespace: "pekwaab-alpha", hosts: ["alpha.app.pekwaab.com", "www.pekwaab.com"] },
+          { namespace: "pekwaab-beta", hosts: ["beta.app.pekwaab.com", "beta.pekwaab.com"] },
+          { namespace: "net", hosts: ["net.teintinu.com"] },
+        ],
+      },
+    );
+
+    const pekwaab = repositories.find((entry) => entry.label === "pekwaab.com")!;
+    expect(pekwaab.namespaces).toEqual(["pekwaab", "pekwaab-alpha", "pekwaab-beta"]);
+    expect(pekwaab.totals.cpuMillis).toBe(60);
+    expect(pekwaab.pods).toHaveLength(3);
+    expect(repositories.find((entry) => entry.label === "net.teintinu.com")).toBeTruthy();
+  });
+
+  test("não junta serviços diferentes do mesmo domínio", () => {
+    const { repositories } = buildRepositories(
+      [pod("net", "manager", 5), pod("portal", "web", 5), pod("fred", "web", 5)],
+      [],
+      {
+        ingresses: [
+          { namespace: "net", hosts: ["net.teintinu.com"] },
+          { namespace: "portal", hosts: ["portal-cvv.teintinu.com"] },
+          { namespace: "fred", hosts: ["fred.teintinu.com"] },
+        ],
+      },
+    );
+
+    expect(repositories.map((entry) => entry.label).sort()).toEqual([
+      "fred.teintinu.com",
+      "net.teintinu.com",
+      "portal-cvv.teintinu.com",
+    ]);
+  });
+});
+
+describe("URL principal com host do catálogo", () => {
+  test("prefere o hostname cadastrado em vez de um alias mais curto", () => {
+    const pod = (namespace: string, name: string) => ({
+      namespace, name, node: "vps1", phase: "Running", image: "", restarts: 0,
+      networkRxBytes: null as number | null, networkTxBytes: null as number | null,
+      repositoryUrl: null as string | null, siteUrls: [] as string[],
+      cpuMillis: 1 as number | null, memoryMiB: null as number | null,
+      cpuRequestMillis: null as number | null, memoryRequestMiB: null as number | null,
+      cpuLimitMillis: null as number | null, memoryLimitMiB: null as number | null,
+    });
+    const { repositories } = buildRepositories([pod("portal", "web")], [], {
+      ingresses: [{ namespace: "portal", hosts: ["portal-cvv.teintinu.com", "cvv.teintinu.com"] }],
+      knownHosts: ["portal-cvv.teintinu.com"],
+    });
+
+    expect(repositories[0]?.label).toBe("portal-cvv.teintinu.com");
+  });
+
+  test("sem catálogo, vence o primeiro host declarado pelo Ingress", () => {
+    const pod = (namespace: string, name: string) => ({
+      namespace, name, node: "vps1", phase: "Running", image: "", restarts: 0,
+      networkRxBytes: null as number | null, networkTxBytes: null as number | null,
+      repositoryUrl: null as string | null, siteUrls: [] as string[],
+      cpuMillis: 1 as number | null, memoryMiB: null as number | null,
+      cpuRequestMillis: null as number | null, memoryRequestMiB: null as number | null,
+      cpuLimitMillis: null as number | null, memoryLimitMiB: null as number | null,
+    });
+    const { repositories } = buildRepositories([pod("portal", "web")], [], {
+      ingresses: [
+        { namespace: "portal", hosts: ["portal-cvv.teintinu.com"] },
+        { namespace: "portal", hosts: ["cvv.teintinu.com", "portal.teintinu.com"] },
+      ],
+    });
+
+    expect(repositories[0]?.label).toBe("portal-cvv.teintinu.com");
   });
 });

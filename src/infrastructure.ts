@@ -209,6 +209,8 @@ export async function collectInfrastructure(
     cpuSampleSeconds?: number;
     /** Mapa hostname público → owner/repositório vindo do catálogo de projetos. */
     hostRepositories?: Record<string, string>;
+    /** Hostnames cadastrados no catálogo (preferidos como URL principal). */
+    knownHosts?: readonly string[];
   } = {},
 ): Promise<InfrastructureSnapshot> {
   const runRemote = options.runRemote ?? runRemoteScript;
@@ -277,6 +279,7 @@ export async function collectInfrastructure(
   const totals = computeTotals(nodeReads, cluster);
   const { repositories, totals: repositoryTotals } = buildRepositories(cluster.pods, cluster.pvcUsage, {
     hostRepositories: options.hostRepositories ?? {},
+    knownHosts: options.knownHosts ?? [],
     ingresses: cluster.ingresses,
   });
   const snapshot: InfrastructureSnapshot = {
@@ -644,16 +647,18 @@ export function computeTotals(
 }
 
 /**
- * Agrupa pods por repositório do GitHub. O rótulo é a URL principal do
- * serviço (primeira URL anotada no deploy; sem anotação, o host do Ingress).
- * Ordem de precedência do repositório: anotação do deploy, projeto do
- * catálogo cujo Ingress aponta para o namespace, e por fim a imagem.
+ * Agrupa pods pelo **serviço**, cuja identidade é a URL principal (a primeira
+ * URL anotada no deploy). Sem anotação, a URL principal vem do Ingress: hosts
+ * do mesmo "site" (pekwaab.com e seus subdomínios, por exemplo) formam uma
+ * família e são somados sob o domínio principal. O repositório GitHub entra
+ * como metadado e link.
  */
 export function buildRepositories(
   pods: readonly PodConsumption[],
   pvcUsage: readonly PvcUsage[],
   options: {
     hostRepositories?: Record<string, string>;
+    knownHosts?: readonly string[];
     ingresses?: readonly ClusterIngress[];
   } = {},
 ): { repositories: RepositoryConsumption[]; totals: RepositoryTotals } {
@@ -672,45 +677,50 @@ export function buildRepositories(
   for (const pvc of pvcUsage) {
     diskByNamespace.set(pvc.namespace, (diskByNamespace.get(pvc.namespace) ?? 0) + pvc.usedMiB);
   }
-  const ingressHosts = new Map<string, string[]>();
+  const hostsByNamespace = new Map<string, string[]>();
   for (const ingress of options.ingresses ?? []) {
-    const list = ingressHosts.get(ingress.namespace) ?? [];
-    list.push(...ingress.hosts);
-    ingressHosts.set(ingress.namespace, list);
+    const list = hostsByNamespace.get(ingress.namespace) ?? [];
+    list.push(...ingress.hosts.filter((host) => !list.includes(host)));
+    hostsByNamespace.set(ingress.namespace, list);
   }
 
-  interface NamespaceInfo {
+  const families = siteFamilies(hostsByNamespace, new Set(options.knownHosts ?? []));
+  const namespaces = new Set<string>([...podsByNamespace.keys(), ...diskByNamespace.keys()]);
+
+  interface ServiceInfo {
+    mainHost: string | null;
+    siteUrl: string | null;
     slug: string | null;
     repositoryUrl: string | null;
-    siteUrl: string | null;
   }
-  const infoByNamespace = new Map<string, NamespaceInfo>();
-  const namespaces = new Set<string>([...podsByNamespace.keys(), ...diskByNamespace.keys()]);
+  const infoByNamespace = new Map<string, ServiceInfo>();
   for (const namespace of namespaces) {
     const namespacePods = podsByNamespace.get(namespace) ?? [];
-    const annotated = namespacePods.find((pod) => pod.repositoryUrl || pod.siteUrls.length > 0);
-    const hosts = ingressHosts.get(namespace) ?? [];
+    const annotated = namespacePods.find((pod) => pod.siteUrls.length > 0);
+    const annotatedHost = annotated?.siteUrls[0] ? hostnameOf(annotated.siteUrls[0]) : null;
+    const family = families.mainHostByNamespace.get(namespace) ?? null;
+    const mainHost = annotatedHost ?? family;
+    const hosts = hostsByNamespace.get(namespace) ?? [];
     const catalogSlug = hosts.map((host) => hostRepositories[host]).find((value): value is string => Boolean(value));
     const annotatedSlug = annotated?.repositoryUrl ? repositorySlug(annotated.repositoryUrl) : null;
     const inferredSlug = inferRepository(namespacePods, knownOwners);
     const slug = annotatedSlug ?? catalogSlug ?? inferredSlug ?? null;
-    const siteUrl = annotated?.siteUrls[0]
-      ?? (hosts[0] ? `https://${hosts[0]}` : null);
     infoByNamespace.set(namespace, {
+      mainHost,
+      siteUrl: annotated?.siteUrls[0] ?? (family ? `https://${family}` : null),
       slug,
       repositoryUrl: annotated?.repositoryUrl ?? (slug ? `https://github.com/${slug}` : null),
-      siteUrl,
     });
   }
 
   const groups = new Map<string, RepositoryConsumption>();
   for (const namespace of [...namespaces].sort()) {
     const info = infoByNamespace.get(namespace)!;
-    const key = info.slug ? `repo:${info.slug}` : `namespace:${namespace}`;
+    const key = info.mainHost ? `site:${info.mainHost}` : `namespace:${namespace}`;
     const group = groups.get(key) ?? {
       key,
-      repository: info.slug,
-      repositoryUrl: info.repositoryUrl,
+      repository: null,
+      repositoryUrl: null,
       siteUrl: null,
       label: "",
       namespaces: [],
@@ -719,6 +729,7 @@ export function buildRepositories(
       shares: { cpu: null, memory: null, disk: null, networkRx: null, networkTx: null },
       podsWithoutMetrics: 0,
     };
+    if (!group.repository && info.slug) group.repository = info.slug;
     if (!group.repositoryUrl && info.repositoryUrl) group.repositoryUrl = info.repositoryUrl;
     if (!group.siteUrl && info.siteUrl) group.siteUrl = info.siteUrl;
     if (!group.namespaces.includes(namespace)) group.namespaces.push(namespace);
@@ -785,6 +796,80 @@ function hostnameOf(url: string): string {
   } catch {
     return url;
   }
+}
+
+/**
+ * Junta hosts do mesmo site: `pekwaab.com` com `www.pekwaab.com`,
+ * `beta.app.pekwaab.com` etc. O domínio principal da família é o mais curto,
+ * com preferência por `.com` (ex.: pekwaab.com entre .com/.org/.net/.info).
+ */
+function siteFamilies(hostsByNamespace: Map<string, string[]>, knownHosts: ReadonlySet<string>): {
+  mainHostByNamespace: Map<string, string>;
+} {
+  const parent = new Map<string, string>();
+  const discovery = new Map<string, number>();
+  const find = (host: string): string => {
+    let current = host;
+    while (parent.get(current) !== current) current = parent.get(current)!;
+    return current;
+  };
+  const union = (left: string, right: string): void => {
+    const a = find(left);
+    const b = find(right);
+    if (a !== b) parent.set(a, b);
+  };
+  const ensure = (host: string): string => {
+    if (!parent.has(host)) {
+      parent.set(host, host);
+      discovery.set(host, discovery.size);
+    }
+    return host;
+  };
+  for (const hosts of hostsByNamespace.values()) {
+    if (hosts.length === 0) continue;
+    const first = ensure(hosts[0]!);
+    for (const host of hosts.slice(1)) union(first, ensure(host));
+  }
+  const allHosts = [...parent.keys()];
+  for (let index = 0; index < allHosts.length; index += 1) {
+    for (let other = index + 1; other < allHosts.length; other += 1) {
+      if (relatedHosts(allHosts[index]!, allHosts[other]!)) union(allHosts[index]!, allHosts[other]!);
+    }
+  }
+  const familyHosts = new Map<string, string[]>();
+  for (const host of parent.keys()) {
+    const root = find(host);
+    const list = familyHosts.get(root) ?? [];
+    list.push(host);
+    familyHosts.set(root, list);
+  }
+  const mainByFamily = new Map<string, string>();
+  for (const [root, hosts] of familyHosts) {
+    // Preferência: host cadastrado no catálogo, domínio mais curto (apex),
+    // .com entre os apex e, por fim, a ordem em que os Ingresses declaram o
+    // host (o primeiro tende a ser o endereço principal do serviço).
+    const candidates = [...hosts].sort((left, right) =>
+      (knownHosts.has(left) ? 0 : 1) - (knownHosts.has(right) ? 0 : 1) ||
+      labelsOf(left) - labelsOf(right) ||
+      (labelsOf(left) === 2 ? (left.endsWith(".com") ? 0 : 1) - (right.endsWith(".com") ? 0 : 1) : 0) ||
+      (discovery.get(left) ?? 0) - (discovery.get(right) ?? 0));
+    mainByFamily.set(root, candidates[0]!);
+  }
+  const mainHostByNamespace = new Map<string, string>();
+  for (const [namespace, hosts] of hostsByNamespace) {
+    if (hosts.length === 0) continue;
+    mainHostByNamespace.set(namespace, mainByFamily.get(find(hosts[0]!))!);
+  }
+  return { mainHostByNamespace };
+}
+
+function relatedHosts(left: string, right: string): boolean {
+  if (left === right) return true;
+  return left.endsWith(`.${right}`) || right.endsWith(`.${left}`);
+}
+
+function labelsOf(host: string): number {
+  return host.split(".").length;
 }
 
 function emptyRepositoryTotals(): RepositoryTotals {
