@@ -351,10 +351,12 @@ export function createInventory(
       $now: now,
     });
   }
-  // Projetos do sistema são geridos pelo app: metadados sempre voltam ao padrão.
+  // Projetos do sistema são geridos pelo app: nome, branch, porta e sondas
+  // voltam ao padrão a cada boot. O repositório e as URLs públicas são
+  // metadados de deploy informados pelo usuário e NÃO são zerados.
   const updateProjectMetadata = database.prepare(`
     UPDATE projects SET
-      name = $name, description = $description, repo_url = $repoUrl, urls = $urls, branch = $branch,
+      name = $name, description = $description, branch = $branch,
       manifest_path = $manifestPath, auth_mode = $authMode, port = $port,
       health_path = $healthPath, zone = $zone
     WHERE id = $id
@@ -364,15 +366,12 @@ export function createInventory(
       $id: project.id,
       $name: project.name,
       $description: project.description,
-      $repoUrl: project.repoUrl,
-      $urls: (project.urls ?? []).join(";"),
       $branch: project.branch,
       $manifestPath: project.manifestPath,
       $authMode: project.authMode,
       $port: project.port,
       $healthPath: project.healthPath,
       $zone: project.zone,
-      $now: now,
     });
   }
   const selectProjects = database.query<ProjectRow, []>(`
