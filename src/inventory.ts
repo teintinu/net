@@ -116,6 +116,7 @@ interface ProjectRow {
   description: string;
   status: ProjectStatus;
   repo_url: string;
+  urls: string;
   branch: string;
   manifest_path: string;
   auth_mode: ManagedProject["authMode"];
@@ -196,12 +197,14 @@ export function createInventory(
       kind TEXT NOT NULL CHECK (kind IN ('identity', 'cluster-manager')),
       description TEXT NOT NULL,
       status TEXT NOT NULL CHECK (status IN ('not-prepared', 'preparing', 'ready', 'failed')),
+      urls TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )
   `);
   ensureColumns(database, "projects", [
     ["repo_url", "TEXT NOT NULL DEFAULT ''"],
+    ["urls", "TEXT NOT NULL DEFAULT ''"],
     ["branch", "TEXT NOT NULL DEFAULT 'production'"],
     ["manifest_path", "TEXT NOT NULL DEFAULT ''"],
     ["auth_mode", "TEXT NOT NULL DEFAULT 'none'"],
@@ -324,9 +327,9 @@ export function createInventory(
   database.prepare("DELETE FROM projects WHERE id = ?").run("dns");
   const insertProject = database.prepare(`
     INSERT OR IGNORE INTO projects
-      (id, hostname, name, kind, description, status, repo_url, branch, manifest_path,
+      (id, hostname, name, kind, description, status, repo_url, urls, branch, manifest_path,
        auth_mode, port, health_path, zone, created_at, updated_at)
-    VALUES ($id, $hostname, $name, $kind, $description, 'not-prepared', $repoUrl, $branch,
+    VALUES ($id, $hostname, $name, $kind, $description, 'not-prepared', $repoUrl, $urls, $branch,
        $manifestPath, $authMode, $port, $healthPath, $zone, $now, $now)
   `);
   const now = new Date().toISOString();
@@ -338,6 +341,7 @@ export function createInventory(
       $kind: project.kind,
       $description: project.description,
       $repoUrl: project.repoUrl,
+      $urls: (project.urls ?? []).join(";"),
       $branch: project.branch,
       $manifestPath: project.manifestPath,
       $authMode: project.authMode,
@@ -350,7 +354,7 @@ export function createInventory(
   // Projetos do sistema são geridos pelo app: metadados sempre voltam ao padrão.
   const updateProjectMetadata = database.prepare(`
     UPDATE projects SET
-      name = $name, description = $description, repo_url = $repoUrl, branch = $branch,
+      name = $name, description = $description, repo_url = $repoUrl, urls = $urls, branch = $branch,
       manifest_path = $manifestPath, auth_mode = $authMode, port = $port,
       health_path = $healthPath, zone = $zone
     WHERE id = $id
@@ -361,6 +365,7 @@ export function createInventory(
       $name: project.name,
       $description: project.description,
       $repoUrl: project.repoUrl,
+      $urls: (project.urls ?? []).join(";"),
       $branch: project.branch,
       $manifestPath: project.manifestPath,
       $authMode: project.authMode,
@@ -371,26 +376,27 @@ export function createInventory(
     });
   }
   const selectProjects = database.query<ProjectRow, []>(`
-    SELECT id, hostname, name, kind, description, status, repo_url, branch, manifest_path,
+    SELECT id, hostname, name, kind, description, status, repo_url, urls, branch, manifest_path,
       auth_mode, port, health_path, zone, created_at, updated_at
     FROM projects ORDER BY id
   `);
   const selectProject = database.query<ProjectRow, [string]>(`
-    SELECT id, hostname, name, kind, description, status, repo_url, branch, manifest_path,
+    SELECT id, hostname, name, kind, description, status, repo_url, urls, branch, manifest_path,
       auth_mode, port, health_path, zone, created_at, updated_at
     FROM projects WHERE id = ?
   `);
   const saveProjectStatement = database.prepare(`
     INSERT INTO projects
-      (id, hostname, name, kind, description, status, repo_url, branch, manifest_path,
+      (id, hostname, name, kind, description, status, repo_url, urls, branch, manifest_path,
        auth_mode, port, health_path, zone, created_at, updated_at)
-    VALUES ($id, $hostname, $name, $kind, $description, $status, $repoUrl, $branch,
+    VALUES ($id, $hostname, $name, $kind, $description, $status, $repoUrl, $urls, $branch,
       $manifestPath, $authMode, $port, $healthPath, $zone, $createdAt, $updatedAt)
     ON CONFLICT(id) DO UPDATE SET
       hostname = excluded.hostname,
       name = excluded.name,
       description = excluded.description,
       repo_url = excluded.repo_url,
+      urls = excluded.urls,
       branch = excluded.branch,
       manifest_path = excluded.manifest_path,
       auth_mode = excluded.auth_mode,
@@ -1201,6 +1207,7 @@ export function createInventory(
         $description: project.description,
         $status: project.status,
         $repoUrl: project.repoUrl,
+        $urls: (project.urls ?? []).join(";"),
         $branch: project.branch,
         $manifestPath: project.manifestPath,
         $authMode: project.authMode,
@@ -1294,6 +1301,7 @@ function mapProjectRow(row: ProjectRow): ManagedProject {
     description: row.description,
     status: row.status,
     repoUrl: row.repo_url,
+    urls: row.urls ? row.urls.split(";").filter(Boolean) : [],
     branch: row.branch,
     manifestPath: row.manifest_path,
     authMode: row.auth_mode,
@@ -1429,6 +1437,7 @@ function migrateProjectsTable(database: Database): void {
       description TEXT NOT NULL,
       status TEXT NOT NULL CHECK (status IN ('not-prepared', 'preparing', 'ready', 'failed')),
       repo_url TEXT NOT NULL DEFAULT '',
+      urls TEXT NOT NULL DEFAULT '',
       branch TEXT NOT NULL DEFAULT 'production',
       manifest_path TEXT NOT NULL DEFAULT '',
       auth_mode TEXT NOT NULL DEFAULT 'none' CHECK (auth_mode IN ('none', 'optional', 'required')),
@@ -1439,11 +1448,11 @@ function migrateProjectsTable(database: Database): void {
       updated_at TEXT NOT NULL
     );
     INSERT INTO projects_migrated (
-      id, hostname, name, kind, description, status, repo_url, branch, manifest_path,
+      id, hostname, name, kind, description, status, repo_url, urls, branch, manifest_path,
       auth_mode, port, health_path, zone, created_at, updated_at
     )
     SELECT id, hostname, name, kind, description, status,
-      COALESCE(repo_url, ''), COALESCE(NULLIF(branch, ''), 'production'), COALESCE(manifest_path, ''),
+      COALESCE(repo_url, ''), '', COALESCE(NULLIF(branch, ''), 'production'), COALESCE(manifest_path, ''),
       COALESCE(NULLIF(auth_mode, ''), 'none'), COALESCE(port, 80), COALESCE(NULLIF(health_path, ''), '/'),
       zone, created_at, updated_at
     FROM projects;

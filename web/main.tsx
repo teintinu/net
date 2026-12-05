@@ -13,6 +13,7 @@ import {
   HardDrive,
   LoaderCircle,
   MoreVertical,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -55,6 +56,7 @@ interface Project {
   description: string;
   status: ProjectStatus;
   repoUrl: string;
+  urls: string[];
   branch: string;
   manifestPath: string;
   authMode: ProjectAuthMode;
@@ -71,6 +73,7 @@ interface ProjectForm {
   name: string;
   description: string;
   repoUrl: string;
+  urls: string;
   branch: string;
   manifestPath: string;
   authMode: ProjectAuthMode;
@@ -445,6 +448,7 @@ const emptyProjectForm: ProjectForm = {
   name: "",
   description: "",
   repoUrl: "",
+  urls: "",
   branch: "production",
   manifestPath: "deploy/kubernetes.yaml",
   authMode: "none",
@@ -572,6 +576,11 @@ function App() {
   const [backupNotice, setBackupNotice] = useState("");
   const [projectFormOpen, setProjectFormOpen] = useState(false);
   const [projectFormTarget, setProjectFormTarget] = useState<Project | null>(null);
+  const [metadataTarget, setMetadataTarget] = useState<Project | null>(null);
+  const [metadataRepo, setMetadataRepo] = useState("");
+  const [metadataUrls, setMetadataUrls] = useState("");
+  const [metadataBusy, setMetadataBusy] = useState(false);
+  const [metadataError, setMetadataError] = useState("");
   const [projectForm, setProjectForm] = useState<ProjectForm>(emptyProjectForm);
   const [projectFormBusy, setProjectFormBusy] = useState(false);
   const [projectFormError, setProjectFormError] = useState("");
@@ -1509,6 +1518,7 @@ function App() {
         name: project.name,
         description: project.description,
         repoUrl: project.repoUrl,
+        urls: project.urls.join(";"),
         branch: project.branch,
         manifestPath: project.manifestPath,
         authMode: project.authMode,
@@ -1519,6 +1529,36 @@ function App() {
       }
       : emptyProjectForm);
     setProjectFormOpen(true);
+  }
+
+  function openProjectMetadata(project: Project) {
+    setMetadataTarget(project);
+    setMetadataRepo(project.repoUrl);
+    setMetadataUrls(project.urls.join(";"));
+    setMetadataError("");
+  }
+
+  async function saveProjectMetadata(event: React.FormEvent) {
+    event.preventDefault();
+    if (!metadataTarget) return;
+    setMetadataBusy(true);
+    setMetadataError("");
+    try {
+      const response = await fetch(`/api/projects/${encodeURIComponent(metadataTarget.id)}/metadata`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repoUrl: metadataRepo, urls: metadataUrls }),
+      });
+      const body = await response.json().catch(() => null) as { error?: string } | null;
+      if (!response.ok) throw new Error(body?.error || "Não foi possível salvar os metadados.");
+      setProjectNotice(`Metadados de ${metadataTarget.name} atualizados. O próximo deploy usa o repositório e a URL principal informados.`);
+      setMetadataTarget(null);
+      await refresh();
+    } catch (cause) {
+      setMetadataError(cause instanceof Error ? cause.message : "Não foi possível salvar os metadados.");
+    } finally {
+      setMetadataBusy(false);
+    }
   }
 
   async function submitProjectForm(event: React.FormEvent) {
@@ -1832,6 +1872,16 @@ function App() {
                     <Wrench size={13} />
                     Preparar projeto
                   </button>
+                  {systemProjectIds.has(project.id) ? (
+                    <button
+                      type="button"
+                      onClick={() => openProjectMetadata(project)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-2 text-xs font-medium text-slate-300 transition hover:bg-slate-800"
+                    >
+                      <Pencil size={12} />
+                      Metadados
+                    </button>
+                  ) : null}
                   {!systemProjectIds.has(project.id) ? (
                     <>
                       <button
@@ -1956,8 +2006,11 @@ function App() {
             <Field label="Hostname público" hint="Sem http://. Subdomínios de hoda5.com e teintinu.com têm DNS automático.">
               <input required value={projectForm.hostname} onChange={(event) => setProjectForm({ ...projectForm, hostname: event.target.value })} placeholder="condominio.hoda5.com" className="form-input" />
             </Field>
-            <Field label="Repositório Git" hint="https://… ou git@host:owner/repo">
+            <Field label="Repositório Git" hint="https://… ou git@host:owner/repo. O deploy falha sem ele.">
               <input required value={projectForm.repoUrl} onChange={(event) => setProjectForm({ ...projectForm, repoUrl: event.target.value })} placeholder="https://github.com/teintinu/condominio" className="form-input" />
+            </Field>
+            <Field label="URLs públicas" hint="A primeira é a principal (mostrada na infraestrutura). As extras são opcionais, separadas por ;">
+              <input value={projectForm.urls} onChange={(event) => setProjectForm({ ...projectForm, urls: event.target.value })} placeholder="https://condominio.hoda5.com;https://www.condominio.hoda5.com" className="form-input" />
             </Field>
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="Branch de publicação">
@@ -2003,6 +2056,47 @@ function App() {
               <button type="submit" disabled={projectFormBusy} className="inline-flex items-center gap-2 rounded-lg bg-emerald-400 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50">
                 {projectFormBusy && <LoaderCircle size={15} className="animate-spin" />}
                 {projectFormTarget ? "Salvar alterações" : "Adicionar projeto"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {metadataTarget && (
+        <Modal
+          title={`Metadados de ${metadataTarget.name}`}
+          description="Repositório GitHub e URLs públicas do serviço. São gravados no pod a cada deploy e usados para agrupar o consumo na infraestrutura."
+          onClose={() => { if (!metadataBusy) setMetadataTarget(null); }}
+        >
+          <form onSubmit={(event) => void saveProjectMetadata(event)} className="space-y-4">
+            <Field label="Repositório GitHub" hint="O deploy falha sem ele.">
+              <input
+                required
+                value={metadataRepo}
+                onChange={(event) => setMetadataRepo(event.currentTarget.value)}
+                placeholder="https://github.com/teintinu/condominio"
+                className="form-input"
+              />
+            </Field>
+            <Field label="URLs públicas" hint="A primeira é a obrigatória (URL principal do serviço). Extras são opcionais, separadas por ;">
+              <input
+                required
+                value={metadataUrls}
+                onChange={(event) => setMetadataUrls(event.currentTarget.value)}
+                placeholder={`https://${metadataTarget.hostname}`}
+                className="form-input"
+              />
+            </Field>
+            <p className="rounded-lg border border-amber-400/20 bg-amber-400/5 p-3 text-xs leading-relaxed text-amber-100/80">
+              Sem repositório e pelo menos uma URL o deploy é recusado antes de aplicar qualquer recurso no cluster.
+              A primeira URL é a que aparece na página de infraestrutura, com link para o site e para o repositório.
+            </p>
+            {metadataError && <p role="alert" className="text-xs text-rose-300">{metadataError}</p>}
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" disabled={metadataBusy} onClick={() => setMetadataTarget(null)} className="rounded-lg border border-slate-700 px-4 py-2.5 text-sm text-slate-300 hover:bg-slate-800 disabled:opacity-50">Cancelar</button>
+              <button type="submit" disabled={metadataBusy} className="inline-flex items-center gap-2 rounded-lg bg-emerald-400 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50">
+                {metadataBusy && <LoaderCircle size={15} className="animate-spin" />}
+                Salvar metadados
               </button>
             </div>
           </form>

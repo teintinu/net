@@ -2064,3 +2064,73 @@ METRICS_DONE`;
     });
   });
 });
+
+describe("metadados de deploy do projeto", () => {
+  test("grava repositório e a URL principal, com extras opcionais", async () => {
+    const inventory = makeInventory();
+    const handler = makeHandler(inventory);
+
+    const response = await handler(new Request("http://localhost/api/projects/net/metadata", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        repoUrl: "https://github.com/teintinu/teintinu-net",
+        urls: "https://net.teintinu.com; https://www.net.teintinu.com",
+      }),
+    }));
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      project: {
+        id: "net",
+        repoUrl: "https://github.com/teintinu/teintinu-net",
+        urls: ["https://net.teintinu.com", "https://www.net.teintinu.com"],
+      },
+    });
+  });
+
+  test("recusa sem repositório e não aceita URL sem https", async () => {
+    const inventory = makeInventory();
+    const handler = makeHandler(inventory);
+
+    const withoutRepo = await handler(new Request("http://localhost/api/projects/net/metadata", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ repoUrl: "", urls: "https://net.teintinu.com" }),
+    }));
+    expect(withoutRepo.status).toBe(400);
+    expect(await withoutRepo.json()).toMatchObject({ field: "repoUrl" });
+
+    const insecure = await handler(new Request("http://localhost/api/projects/net/metadata", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ repoUrl: "https://github.com/teintinu/teintinu-net", urls: "http://net.teintinu.com" }),
+    }));
+    expect(insecure.status).toBe(400);
+    expect(await insecure.json()).toMatchObject({ field: "urls" });
+
+    const withoutUrl = await handler(new Request("http://localhost/api/projects/net/metadata", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ repoUrl: "https://github.com/teintinu/teintinu-net", urls: "" }),
+    }));
+    expect(withoutUrl.status).toBe(400);
+    expect(await withoutUrl.json()).toMatchObject({ field: "urls" });
+  });
+
+  test("projeto do sistema aceita somente os metadados de deploy", async () => {
+    const inventory = makeInventory();
+    const handler = makeHandler(inventory);
+
+    const response = await handler(new Request("http://localhost/api/projects/net/metadata", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ repoUrl: "https://github.com/teintinu/teintinu-net", urls: "https://net.teintinu.com" }),
+    }));
+
+    expect(response.status).toBe(200);
+    const body = await response.json() as { project: { hostname: string; urls: string[] } };
+    expect(body.project.hostname).toBe("net.teintinu.com");
+    expect(body.project.urls).toEqual(["https://net.teintinu.com"]);
+  });
+});

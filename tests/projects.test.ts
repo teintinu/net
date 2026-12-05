@@ -32,6 +32,7 @@ describe("validateProjectInput", () => {
     name: "Condomínio",
     description: "Site da ecovila",
     repoUrl: "https://github.com/teintinu/condominio",
+    urls: [],
     branch: "production",
     manifestPath: "deploy/kubernetes.yaml",
     authMode: "none",

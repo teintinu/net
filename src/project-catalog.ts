@@ -4,6 +4,7 @@ import {
   ProjectInputError,
   initialProjects,
   managedZoneForHostname,
+  normalizePublicUrls,
   validateProjectInput,
   type ManagedProject,
   type ProjectInput,
@@ -87,6 +88,45 @@ export function updateProject(
   const project: ManagedProject = {
     ...current,
     ...validated,
+    updatedAt: now().toISOString(),
+  };
+  inventory.saveProject(project);
+  return project;
+}
+
+/**
+ * Atualiza somente os metadados de deploy (repositório e URLs). É o caminho
+ * usado também pelos projetos do sistema (auth e net), cujo restante do
+ * cadastro é gerido pelo app. O deploy recusa projetos sem esses dados.
+ */
+export function updateProjectMetadata(
+  inventory: Inventory,
+  id: string,
+  input: { repoUrl: string; urls: string },
+  now: () => Date = () => new Date(),
+): ManagedProject {
+  const current = inventory.getProject(id);
+  if (!current) {
+    throw new ProjectConflictError(`Projeto '${id}' não encontrado.`, 404);
+  }
+  const repoUrl = input.repoUrl.trim().replace(/\.git$/, "");
+  if (!/^https:\/\/\S+$/i.test(repoUrl) && !/^(?:git@|ssh:\/\/)\S+$/i.test(repoUrl)) {
+    throw new ProjectInputError(
+      "repoUrl",
+      "Informe a URL do repositório GitHub (https://github.com/owner/repo). O deploy falha sem ela.",
+    );
+  }
+  const urls = normalizePublicUrls(input.urls.split(";"), current.hostname);
+  if (urls.length === 0) {
+    throw new ProjectInputError(
+      "urls",
+      "Informe a URL principal do serviço (as extras são opcionais, separadas por ;). O deploy falha sem ela.",
+    );
+  }
+  const project: ManagedProject = {
+    ...current,
+    repoUrl,
+    urls,
     updatedAt: now().toISOString(),
   };
   inventory.saveProject(project);

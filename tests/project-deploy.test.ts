@@ -22,10 +22,15 @@ const controlPlane: ManagedNode = {
   updatedAt: "",
 };
 
+const deployMetadata = {
+  repository: "https://github.com/teintinu/auth",
+  urls: ["https://auth.hoda5.com"],
+};
+
 const context = buildDeployContext("auth", {
   adminPassword: "admin-senha-forte",
   postgresPassword: "db-senha-forte",
-}, { acmeEmail: "dono@example.com" });
+}, { acmeEmail: "dono@example.com", ...deployMetadata });
 
 function runner(responder: (script: string) => string, scripts: string[] = []) {
   return async (_node: ManagedNode, script: string) => {
@@ -43,12 +48,17 @@ describe("deploy context", () => {
       ingressName: "keycloak",
       tlsSecretName: "auth-hoda5-tls",
     });
-    const net = buildDeployContext("net", { adminPassword: "a", postgresPassword: "b" });
+    const net = buildDeployContext("net", { adminPassword: "a", postgresPassword: "b" }, {
+      repository: "https://github.com/teintinu/net",
+      urls: ["https://net.teintinu.com", "https://www.net.teintinu.com"],
+    });
     expect(net).toMatchObject({
       namespace: "net",
       hostname: "net.teintinu.com",
       ingressName: "manager",
       managerImage: "kube-node-manager:runtime",
+      repository: "https://github.com/teintinu/net",
+      urls: ["https://net.teintinu.com", "https://www.net.teintinu.com"],
     });
   });
 });
@@ -174,7 +184,7 @@ describe("manager deployment", () => {
   test("refuses to deploy without the local image", async () => {
     await expect(deployManager(
       controlPlane,
-      buildDeployContext("net", { adminPassword: "a", postgresPassword: "b" }),
+      buildDeployContext("net", { adminPassword: "a", postgresPassword: "b" }, deployMetadata),
       () => {},
       runner(() => "IMAGE_MISSING"),
     )).rejects.toThrow("não está no nó");
@@ -183,7 +193,7 @@ describe("manager deployment", () => {
   test("applies the manager deployment with a PVC when the image exists", async () => {
     const scripts: string[] = [];
     const progress: DeployProgress[] = [];
-    const net = buildDeployContext("net", { adminPassword: "a", postgresPassword: "b" });
+    const net = buildDeployContext("net", { adminPassword: "a", postgresPassword: "b" }, deployMetadata);
     await deployManager(
       controlPlane,
       net,
@@ -231,7 +241,7 @@ describe("contrato dos passos (verificar → executar → verificar → marcar)"
   });
 
   test("não considera validado enquanto o pod novo ainda não está no ar", async () => {
-    const net = buildDeployContext("net", { adminPassword: "a", postgresPassword: "b" });
+    const net = buildDeployContext("net", { adminPassword: "a", postgresPassword: "b" }, deployMetadata);
     const scripts: string[] = [];
     const runner = async (_node: ManagedNode, script: string) => {
       scripts.push(script);
@@ -254,7 +264,7 @@ describe("contrato dos passos (verificar → executar → verificar → marcar)"
   });
 
   test("reaplica quando o deployment está com a revisão antiga do manifesto", async () => {
-    const net = buildDeployContext("net", { adminPassword: "a", postgresPassword: "b" });
+    const net = buildDeployContext("net", { adminPassword: "a", postgresPassword: "b" }, deployMetadata);
     let applied = false;
     const runner = async (_node: ManagedNode, script: string) => {
       if (script.includes("IMAGE_PRESENT")) return "IMAGE_PRESENT\nOIDC_CLIENT=none";
@@ -279,10 +289,10 @@ describe("contrato dos passos (verificar → executar → verificar → marcar)"
     const progress: DeployProgress[] = [];
     await expect(deployManager(
       controlPlane,
-      buildDeployContext("net", { adminPassword: "a", postgresPassword: "b" }),
+      buildDeployContext("net", { adminPassword: "a", postgresPassword: "b" }, deployMetadata),
       (update) => progress.push(update),
       deployAwareRunner(
-        buildDeployContext("net", { adminPassword: "a", postgresPassword: "b" }),
+        buildDeployContext("net", { adminPassword: "a", postgresPassword: "b" }, deployMetadata),
         { workload: "never" },
       ),
     )).rejects.toMatchObject({ code: "MANAGER_NOT_VALIDATED" });
@@ -358,5 +368,45 @@ describe("image import", () => {
       stream: async () => "",
       runRemote: async () => "IMAGE_NOT_FOUND",
     })).rejects.toThrow("não apareceu");
+  });
+});
+
+describe("metadados obrigatórios do deploy", () => {
+  test("recusa publicar sem repositório e sem URL principal, sem tocar no cluster", async () => {
+    const scripts: string[] = [];
+    const run = runner(() => "nada", scripts);
+    const withoutMetadata = buildDeployContext("net", { adminPassword: "a", postgresPassword: "b" });
+
+    const manager = deployManager(controlPlane, withoutMetadata, () => {}, run);
+    await expect(manager).rejects.toBeInstanceOf(DeployError);
+    await expect(manager).rejects.toMatchObject({
+      code: "DEPLOY_METADATA_MISSING",
+      recovery: expect.stringContaining("separadas por ;"),
+    });
+
+    const keycloak = deployKeycloak(controlPlane, withoutMetadata, () => {}, run);
+    await expect(keycloak).rejects.toMatchObject({ code: "DEPLOY_METADATA_MISSING" });
+    expect(scripts).toHaveLength(0);
+
+    const withoutUrl = buildDeployContext("net", { adminPassword: "a", postgresPassword: "b" }, {
+      repository: "https://github.com/teintinu/net",
+      urls: [],
+    });
+    await expect(deployManager(controlPlane, withoutUrl, () => {}, run))
+      .rejects.toMatchObject({ code: "DEPLOY_METADATA_MISSING" });
+    expect(scripts).toHaveLength(0);
+  });
+
+  test("uma URL principal basta; as extras são opcionais", async () => {
+    const withOneUrl = buildDeployContext("net", { adminPassword: "a", postgresPassword: "b" }, {
+      repository: "https://github.com/teintinu/net",
+      urls: ["https://net.teintinu.com"],
+    });
+    const scripts: string[] = [];
+    await deployManager(controlPlane, withOneUrl, () => {}, deployAwareRunner(withOneUrl, {}, scripts));
+
+    const deployScript = scripts.find((script) => script.includes("kind: Deployment"))!;
+    expect(deployScript).toContain('kube-node-manager.io/urls: "https://net.teintinu.com"');
+    expect(deployScript).toContain('kube-node-manager.io/repository: "https://github.com/teintinu/net"');
   });
 });

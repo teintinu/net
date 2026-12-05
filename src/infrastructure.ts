@@ -89,6 +89,9 @@ export interface PodConsumption {
   /** Bytes acumulados desde o início do pod (kubelet summary API). */
   networkRxBytes: number | null;
   networkTxBytes: number | null;
+  /** Anotações do deploy: repositório GitHub e URLs públicas (a 1ª é a principal). */
+  repositoryUrl: string | null;
+  siteUrls: string[];
   cpuMillis: number | null;
   memoryMiB: number | null;
   cpuRequestMillis: number | null;
@@ -135,6 +138,12 @@ export interface RepositoryConsumption {
   key: string;
   /** owner/projeto do GitHub, quando conhecido. */
   repository: string | null;
+  /** Link para abrir o repositório. */
+  repositoryUrl: string | null;
+  /** Primeira URL pública do serviço (abre o site). */
+  siteUrl: string | null;
+  /** Rótulo exibido: host da URL principal, repositório ou namespace. */
+  label: string;
   namespaces: string[];
   pods: PodConsumption[];
   totals: RepositoryTotals;
@@ -198,8 +207,6 @@ export async function collectInfrastructure(
     now?: () => Date;
     /** Intervalo da amostra de CPU em segundos (mínimo aceito pelo script: 0.3). */
     cpuSampleSeconds?: number;
-    /** Mapa namespace → owner/repositório definido pelo usuário. */
-    repositories?: Record<string, string>;
     /** Mapa hostname público → owner/repositório vindo do catálogo de projetos. */
     hostRepositories?: Record<string, string>;
   } = {},
@@ -269,7 +276,6 @@ export async function collectInfrastructure(
   cluster.pvcUsage = [...pvcByName.values()];
   const totals = computeTotals(nodeReads, cluster);
   const { repositories, totals: repositoryTotals } = buildRepositories(cluster.pods, cluster.pvcUsage, {
-    repositories: options.repositories ?? {},
     hostRepositories: options.hostRepositories ?? {},
     ingresses: cluster.ingresses,
   });
@@ -382,6 +388,23 @@ echo "TOP_PODS_END"
 echo "INGHOST_BEGIN"
 K get ingress -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"|"}{.spec.rules[*].host}{"\\n"}{end}' 2>/dev/null || true
 echo "INGHOST_END"
+echo "ANNOT_BEGIN"
+K get pods -A -o json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for item in data.get("items") or []:
+    meta = item.get("metadata") or {}
+    annotations = meta.get("annotations") or {}
+    repository = annotations.get("kube-node-manager.io/repository") or ""
+    urls = annotations.get("kube-node-manager.io/urls") or ""
+    if not repository and not urls:
+        continue
+    print("ANNOT|%s|%s|%s|%s" % (meta.get("namespace") or "", meta.get("name") or "", repository, urls))
+' || true
+echo "ANNOT_END"
 echo "PODSTATS_BEGIN"
 if command -v python3 >/dev/null 2>&1; then
   for node in $(K get nodes -o name 2>/dev/null | cut -d/ -f2); do
@@ -520,6 +543,16 @@ export function parseClusterMetrics(output: string, readAt: string): ClusterInfr
     })
     .filter((node): node is ClusterNodeMetric => node !== null);
 
+  const annotationsByPod = new Map<string, { repositoryUrl: string; siteUrls: string[] }>();
+  for (const line of readSection(output, "ANNOT")) {
+    const [kind, namespace, name, repository, urls] = line.trim().split("|");
+    if (kind !== "ANNOT" || !namespace || !name) continue;
+    annotationsByPod.set(`${namespace}/${name}`, {
+      repositoryUrl: (repository ?? "").trim(),
+      siteUrls: (urls ?? "").split(";").map((value) => value.trim()).filter(Boolean),
+    });
+  }
+
   const networkByPod = new Map<string, { rx: number; tx: number }>();
   for (const line of readSection(output, "PODSTATS")) {
     const [kind, namespace, name, rx, tx] = line.trim().split("|");
@@ -544,6 +577,7 @@ export function parseClusterMetrics(output: string, readAt: string): ClusterInfr
       if (!namespace || !name) return null;
       const usage = usageByPod.get(`${namespace}/${name}`);
       const network = networkByPod.get(`${namespace}/${name}`);
+      const annotation = annotationsByPod.get(`${namespace}/${name}`);
       return {
         namespace,
         name,
@@ -553,6 +587,8 @@ export function parseClusterMetrics(output: string, readAt: string): ClusterInfr
         restarts: sumIntegers(restarts ?? ""),
         networkRxBytes: network ? network.rx : null,
         networkTxBytes: network ? network.tx : null,
+        repositoryUrl: annotation?.repositoryUrl || null,
+        siteUrls: annotation?.siteUrls ?? [],
         cpuMillis: usage ? usage.cpuMillis : null,
         memoryMiB: usage && usage.memoryMiB > 0 ? usage.memoryMiB : null,
         cpuRequestMillis: sumResourceTokens(requests ?? "", "cpu", cpuMillis),
@@ -608,28 +644,23 @@ export function computeTotals(
 }
 
 /**
- * Agrupa pods por repositório do GitHub. A ordem de precedência é: mapa
- * definido pelo usuário, repositório do projeto cujo Ingress aponta para o
- * namespace, e por fim o repositório extraído da imagem (quando o dono já é
- * conhecido no catálogo). Sem nenhuma dessas informações, o grupo é o próprio
- * namespace e o nome do repositório fica em branco na tela.
+ * Agrupa pods por repositório do GitHub. O rótulo é a URL principal do
+ * serviço (primeira URL anotada no deploy; sem anotação, o host do Ingress).
+ * Ordem de precedência do repositório: anotação do deploy, projeto do
+ * catálogo cujo Ingress aponta para o namespace, e por fim a imagem.
  */
 export function buildRepositories(
   pods: readonly PodConsumption[],
   pvcUsage: readonly PvcUsage[],
   options: {
-    repositories?: Record<string, string>;
     hostRepositories?: Record<string, string>;
     ingresses?: readonly ClusterIngress[];
   } = {},
 ): { repositories: RepositoryConsumption[]; totals: RepositoryTotals } {
-  const explicit = options.repositories ?? {};
   const hostRepositories = options.hostRepositories ?? {};
-  const knownOwners = new Set<string>();
-  for (const value of [...Object.values(explicit), ...Object.values(hostRepositories)]) {
-    const owner = value.split("/")[0];
-    if (owner) knownOwners.add(owner);
-  }
+  const knownOwners = new Set(
+    Object.values(hostRepositories).map((value) => value.split("/")[0]).filter((owner): owner is string => Boolean(owner)),
+  );
 
   const podsByNamespace = new Map<string, PodConsumption[]>();
   for (const pod of pods) {
@@ -641,41 +672,55 @@ export function buildRepositories(
   for (const pvc of pvcUsage) {
     diskByNamespace.set(pvc.namespace, (diskByNamespace.get(pvc.namespace) ?? 0) + pvc.usedMiB);
   }
+  const ingressHosts = new Map<string, string[]>();
+  for (const ingress of options.ingresses ?? []) {
+    const list = ingressHosts.get(ingress.namespace) ?? [];
+    list.push(...ingress.hosts);
+    ingressHosts.set(ingress.namespace, list);
+  }
 
-  const repositoryByNamespace = new Map<string, string>();
+  interface NamespaceInfo {
+    slug: string | null;
+    repositoryUrl: string | null;
+    siteUrl: string | null;
+  }
+  const infoByNamespace = new Map<string, NamespaceInfo>();
   const namespaces = new Set<string>([...podsByNamespace.keys(), ...diskByNamespace.keys()]);
   for (const namespace of namespaces) {
-    const mapped = explicit[namespace]?.trim();
-    if (mapped) {
-      repositoryByNamespace.set(namespace, mapped);
-      continue;
-    }
-    const fromIngress = (options.ingresses ?? [])
-      .filter((ingress) => ingress.namespace === namespace)
-      .flatMap((ingress) => ingress.hosts)
-      .map((host) => hostRepositories[host])
-      .find((value): value is string => Boolean(value));
-    if (fromIngress) {
-      repositoryByNamespace.set(namespace, fromIngress);
-      continue;
-    }
-    const inferred = inferRepository(podsByNamespace.get(namespace) ?? [], knownOwners);
-    if (inferred) repositoryByNamespace.set(namespace, inferred);
+    const namespacePods = podsByNamespace.get(namespace) ?? [];
+    const annotated = namespacePods.find((pod) => pod.repositoryUrl || pod.siteUrls.length > 0);
+    const hosts = ingressHosts.get(namespace) ?? [];
+    const catalogSlug = hosts.map((host) => hostRepositories[host]).find((value): value is string => Boolean(value));
+    const annotatedSlug = annotated?.repositoryUrl ? repositorySlug(annotated.repositoryUrl) : null;
+    const inferredSlug = inferRepository(namespacePods, knownOwners);
+    const slug = annotatedSlug ?? catalogSlug ?? inferredSlug ?? null;
+    const siteUrl = annotated?.siteUrls[0]
+      ?? (hosts[0] ? `https://${hosts[0]}` : null);
+    infoByNamespace.set(namespace, {
+      slug,
+      repositoryUrl: annotated?.repositoryUrl ?? (slug ? `https://github.com/${slug}` : null),
+      siteUrl,
+    });
   }
 
   const groups = new Map<string, RepositoryConsumption>();
-  for (const namespace of namespaces) {
-    const repository = repositoryByNamespace.get(namespace) ?? null;
-    const key = repository ?? `namespace:${namespace}`;
+  for (const namespace of [...namespaces].sort()) {
+    const info = infoByNamespace.get(namespace)!;
+    const key = info.slug ? `repo:${info.slug}` : `namespace:${namespace}`;
     const group = groups.get(key) ?? {
       key,
-      repository,
+      repository: info.slug,
+      repositoryUrl: info.repositoryUrl,
+      siteUrl: null,
+      label: "",
       namespaces: [],
       pods: [],
       totals: emptyRepositoryTotals(),
       shares: { cpu: null, memory: null, disk: null, networkRx: null, networkTx: null },
       podsWithoutMetrics: 0,
     };
+    if (!group.repositoryUrl && info.repositoryUrl) group.repositoryUrl = info.repositoryUrl;
+    if (!group.siteUrl && info.siteUrl) group.siteUrl = info.siteUrl;
     if (!group.namespaces.includes(namespace)) group.namespaces.push(namespace);
     group.pods.push(...(podsByNamespace.get(namespace) ?? []));
     groups.set(key, group);
@@ -683,7 +728,9 @@ export function buildRepositories(
 
   const repositories = [...groups.values()];
   for (const repository of repositories) {
-    repository.namespaces.sort();
+    repository.label = repository.siteUrl
+      ? hostnameOf(repository.siteUrl)
+      : repository.repository ?? repository.namespaces[0] ?? repository.key;
     repository.pods.sort((left, right) => (right.cpuMillis ?? -1) - (left.cpuMillis ?? -1));
     repository.podsWithoutMetrics = repository.pods.filter(
       (pod) => pod.cpuMillis === null && pod.memoryMiB === null,
@@ -721,8 +768,23 @@ export function buildRepositories(
   repositories.sort((left, right) =>
     (right.totals.cpuMillis ?? -1) - (left.totals.cpuMillis ?? -1) ||
     (right.totals.memoryMiB ?? -1) - (left.totals.memoryMiB ?? -1) ||
-    left.key.localeCompare(right.key));
+    left.label.localeCompare(right.label));
   return { repositories, totals };
+}
+
+/** `https://github.com/owner/repo` ou `git@github.com:owner/repo` → "owner/repo". */
+export function repositorySlug(value: string): string | null {
+  const match = value.trim().match(/github\.com[/:]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i);
+  if (!match?.[1] || !match[2]) return null;
+  return `${match[1]}/${match[2].replace(/\.git$/i, "")}`;
+}
+
+function hostnameOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
 }
 
 function emptyRepositoryTotals(): RepositoryTotals {

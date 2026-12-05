@@ -24,6 +24,7 @@ import {
   createProject,
   removeProjectWithBackup,
   updateProject,
+  updateProjectMetadata,
 } from "./project-catalog.ts";
 import {
   defaultManagerAllowedEmails,
@@ -242,21 +243,6 @@ export function createApiHandler(
   let infrastructureCache: { snapshot: InfrastructureSnapshot; expiresAt: number } | null = null;
   let infrastructureInFlight: Promise<InfrastructureSnapshot> | null = null;
   const infrastructureCacheMs = 15_000;
-  const infrastructureRepositoryMap = (): Record<string, string> => {
-    const raw = inventory.getSetting("infrastructure-repositories");
-    if (!raw) return {};
-    try {
-      const parsed = JSON.parse(raw) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-      const map: Record<string, string> = {};
-      for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-        if (typeof value === "string" && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value)) map[key] = value;
-      }
-      return map;
-    } catch {
-      return {};
-    }
-  };
   const infrastructureHostRepositories = (): Record<string, string> => {
     const map: Record<string, string> = {};
     for (const project of inventory.listProjects()) {
@@ -274,7 +260,6 @@ export function createApiHandler(
     if (infrastructureInFlight) return infrastructureInFlight;
     const nodes = inventory.listNodes();
     infrastructureInFlight = readInfrastructure(nodes, {
-      repositories: infrastructureRepositoryMap(),
       hostRepositories: infrastructureHostRepositories(),
     })
       .then((snapshot) => {
@@ -521,24 +506,6 @@ export function createApiHandler(
         return json({ snapshot });
       }
 
-      if (url.pathname === "/api/infrastructure/repositories" && request.method === "PUT") {
-        const body = await readJson(request);
-        const namespace = typeof body.namespace === "string" ? body.namespace.trim() : "";
-        const repository = typeof body.repository === "string" ? body.repository.trim() : "";
-        if (!namespace || namespace.length > 253) {
-          return json({ error: "Informe o namespace do grupo." }, 400);
-        }
-        if (repository && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) {
-          return json({ error: "Use owner/projeto, por exemplo teintinu/pekwaab." }, 400);
-        }
-        const map = infrastructureRepositoryMap();
-        if (repository) map[namespace] = repository;
-        else delete map[namespace];
-        inventory.setSetting("infrastructure-repositories", JSON.stringify(map));
-        infrastructureCache = null;
-        return json({ repositories: map });
-      }
-
       if (url.pathname === "/api/cluster/workloads" && request.method === "GET") {
         const controlPlane = inventory.listNodes().find((node) => node.role === "control-plane");
         if (!controlPlane) {
@@ -576,6 +543,23 @@ export function createApiHandler(
         try {
           const project = createProject(inventory, parseProjectInput(await readJson(request)));
           return json({ project }, 201);
+        } catch (error) {
+          return projectErrorResponse(error);
+        }
+      }
+
+      const projectMetadataAction = url.pathname.match(/^\/api\/projects\/([^/]+)\/metadata$/);
+      if (projectMetadataAction && request.method === "PUT") {
+        const projectId = decodeURIComponent(projectMetadataAction[1] ?? "");
+        try {
+          const body = await readJson(request);
+          const project = updateProjectMetadata(inventory, projectId, {
+            repoUrl: typeof body.repoUrl === "string" ? body.repoUrl : "",
+            urls: typeof body.urls === "string"
+              ? body.urls
+              : Array.isArray(body.urls) ? body.urls.join(";") : "",
+          });
+          return json({ project });
         } catch (error) {
           return projectErrorResponse(error);
         }
@@ -1073,10 +1057,13 @@ export function createApiHandler(
             }
           }
         }
+        const project = inventory.getProject(projectId);
         const context = buildDeployContext(projectId, { adminPassword, postgresPassword }, {
           acmeEmail,
           managerImage,
           oidc,
+          repository: project?.repoUrl ?? "",
+          urls: project?.urls ?? [],
         });
         const operation: DeployOperationView = {
           projectId,
@@ -1983,6 +1970,7 @@ function parseProjectInput(body: Record<string, unknown>): ProjectInput {
     name: text("name"),
     description: text("description"),
     repoUrl: text("repoUrl"),
+    urls: text("urls").split(";").map((value) => value.trim()).filter(Boolean),
     branch: text("branch") || defaultBranch,
     manifestPath: text("manifestPath") || defaultManifestPath,
     authMode: (text("authMode") || "none") as ProjectInput["authMode"],

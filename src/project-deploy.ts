@@ -58,6 +58,10 @@ export interface DeployContext {
   projectId: DeployProjectId;
   namespace: string;
   hostname: string;
+  /** Repositório GitHub do serviço; obrigatório para publicar. */
+  repository: string;
+  /** URLs públicas do serviço; a primeira é a principal. */
+  urls: string[];
   ingressName: string;
   tlsSecretName: string;
   acmeEmail: string;
@@ -81,7 +85,7 @@ const httpsRedirectMiddlewareName = "redirect-https";
  * o deployment antigo como "já validado" e aplica a revisão atual (rolling
  * update, sem derrubar a versão que está no ar).
  */
-export const deploySpecRevision = "health-ready-v2";
+export const deploySpecRevision = "deploy-metadata-v1";
 /** Nome do middleware que traduz /ready para a rota nativa do Keycloak. */
 const readyRewriteMiddlewareName = "ready-rewrite";
 const managerImageDefault = process.env.KUBE_NODE_MANAGER_MANAGER_IMAGE?.trim() || "kube-node-manager:runtime";
@@ -229,7 +233,13 @@ printf 'READY=%s\nISSUER=%s\n' "$ready" "$issuer"`, 60_000);
 export function buildDeployContext(
   projectId: DeployProjectId,
   secrets: { adminPassword: string; postgresPassword: string },
-  options: { acmeEmail?: string; managerImage?: string; oidc?: ManagerOidcEnv | null } = {},
+  options: {
+    acmeEmail?: string;
+    managerImage?: string;
+    oidc?: ManagerOidcEnv | null;
+    repository?: string;
+    urls?: string[];
+  } = {},
 ): DeployContext {
   const isAuth = projectId === "auth";
   return {
@@ -247,7 +257,25 @@ export function buildDeployContext(
     postgresPassword: secrets.postgresPassword,
     email: options.acmeEmail ?? "josefernandotolentino@gmail.com",
     oidc: options.oidc ?? null,
+    repository: options.repository?.trim() ?? "",
+    urls: options.urls ?? [],
   };
+}
+
+/**
+ * Contrato de publicação: todo deploy precisa declarar o repositório GitHub e
+ * as URLs públicas (a primeira é a principal). Esses dados viram anotações no
+ * pod para a página de infraestrutura agrupar o consumo por repositório.
+ */
+export function assertDeployMetadata(context: DeployContext): void {
+  if (!context.repository.trim() || context.urls.length === 0) {
+    throw new DeployError(
+      "DEPLOY_METADATA_MISSING",
+      `O deploy de ${context.hostname} exige o repositório GitHub e pelo menos uma URL pública.`,
+      "Abra o projeto no painel e preencha o repositório e as URLs (separadas por ;). Nada foi alterado no cluster enquanto os dois não estiverem preenchidos.",
+      409,
+    );
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -450,6 +478,7 @@ export async function deployKeycloak(
   onProgress: (progress: DeployProgress) => void,
   runRemote: RemoteRunner = runRemoteScript,
 ): Promise<void> {
+  assertDeployMetadata(context);
   await ensureNamespaceAndIngress(node, context, "keycloak", 8080, onProgress, runRemote, {
     port: 9000,
     rewriteReady: true,
@@ -581,6 +610,8 @@ spec:
         app: keycloak
       annotations:
         kube-node-manager.io/deploy-spec: "${deploySpecRevision}"
+        kube-node-manager.io/repository: ${yamlScalar(context.repository)}
+        kube-node-manager.io/urls: ${yamlScalar(context.urls.join(";"))}
     spec:
       terminationGracePeriodSeconds: 60
       containers:
@@ -694,6 +725,7 @@ export async function deployManager(
   onProgress: (progress: DeployProgress) => void,
   runRemote: RemoteRunner = runRemoteScript,
 ): Promise<void> {
+  assertDeployMetadata(context);
   report(onProgress, "manager-image", "running", "Verificando a imagem local do gerenciador no nó.");
   const imageCheck = await runRemote(node, `set -eu
 K() { if [ "$(id -u)" -eq 0 ]; then /usr/local/bin/k3s kubectl "$@"; else sudo -n /usr/local/bin/k3s kubectl "$@"; fi; }
@@ -812,6 +844,8 @@ spec:
         app: manager
       annotations:
         kube-node-manager.io/deploy-spec: "${deploySpecRevision}"
+        kube-node-manager.io/repository: ${yamlScalar(context.repository)}
+        kube-node-manager.io/urls: ${yamlScalar(context.urls.join(";"))}
     spec:
       terminationGracePeriodSeconds: 30
       containers:

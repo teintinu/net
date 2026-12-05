@@ -493,7 +493,12 @@ export async function convergePublications(
         continue;
       }
     }
-    const context = buildDeployContext(target.projectId, secrets, { oidc });
+    const project = inventory.getProject(target.projectId);
+    const context = buildDeployContext(target.projectId, secrets, {
+      oidc,
+      repository: project?.repoUrl ?? "",
+      urls: project?.urls ?? [],
+    });
 
     if (previous?.state === "published" && ingress && !keycloakConfig) {
       const verification = await verifyDeployment(controlPlane, context, () => {}, runRemote).catch(() => null);

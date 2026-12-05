@@ -7,9 +7,9 @@ import {
   Cpu,
   Database,
   HardDrive,
+  Link2,
   LoaderCircle,
   MemoryStick,
-  Pencil,
   RefreshCw,
   Server,
   ShieldAlert,
@@ -169,7 +169,7 @@ export function InfrastructureSection() {
               </div>
             </section>
 
-            <Repositories snapshot={snapshot} onMapped={() => void load("manual")} />
+            <Repositories snapshot={snapshot} />
 
             <ClusterNodes
               nodes={snapshot.cluster.nodes}
@@ -402,50 +402,11 @@ function Meter({ percent, className = "" }: { percent: number; className?: strin
   );
 }
 
-function Repositories({
-  snapshot,
-  onMapped,
-}: {
-  snapshot: InfrastructureSnapshot;
-  onMapped: () => void;
-}) {
+function Repositories({ snapshot }: { snapshot: InfrastructureSnapshot }) {
   const [expanded, setExpanded] = useState<string | null>(null);
-  const [editing, setEditing] = useState<string | null>(null);
-  const [draft, setDraft] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
   const totals = snapshot.repositoryTotals;
   const repositories = snapshot.repositories;
-
-  const save = async (namespaces: string[]) => {
-    const value = draft.trim();
-    if (!value) {
-      setError("Informe owner/projeto, por exemplo teintinu/pekwaab.");
-      return;
-    }
-    setSaving(true);
-    setError("");
-    try {
-      for (const namespace of namespaces) {
-        const response = await fetch("/api/infrastructure/repositories", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ namespace, repository: value }),
-        });
-        if (!response.ok) {
-          const body = await response.json().catch(() => ({})) as { error?: string };
-          throw new Error(body.error ?? "Não foi possível salvar o repositório.");
-        }
-      }
-      setEditing(null);
-      setDraft("");
-      onMapped();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Não foi possível salvar o repositório.");
-    } finally {
-      setSaving(false);
-    }
-  };
+  const stop = (event: React.MouseEvent) => event.stopPropagation();
 
   return (
     <section className="rounded-2xl border border-slate-800/90 bg-slate-900/55 shadow-lg shadow-black/10">
@@ -462,10 +423,6 @@ function Repositories({
         </p>
       </div>
 
-      {error ? (
-        <p className="border-b border-rose-400/20 bg-rose-400/5 px-5 py-2 text-xs text-rose-200">{error}</p>
-      ) : null}
-
       {repositories.length === 0 ? (
         <p className="px-5 py-8 text-center text-xs text-slate-500">
           Nenhum pod com consumo identificado nesta leitura.
@@ -475,7 +432,7 @@ function Repositories({
           <table className="w-full min-w-240 border-collapse text-left text-xs">
             <thead>
               <tr className="border-b border-slate-800/70 bg-slate-950/25 text-[10px] uppercase tracking-[0.14em] text-slate-500">
-                <th className="px-5 py-3">Repositório</th>
+                <th className="px-5 py-3">Serviço / repositório</th>
                 <th className="px-4 py-3">CPU</th>
                 <th className="px-4 py-3">Memória</th>
                 <th className="px-4 py-3">Disco (PVC)</th>
@@ -486,7 +443,6 @@ function Repositories({
             <tbody className="divide-y divide-slate-800/60">
               {repositories.map((repository) => {
                 const open = expanded === repository.key;
-                const mapping = editing === repository.key;
                 return (
                   <React.Fragment key={repository.key}>
                     <tr
@@ -501,67 +457,42 @@ function Repositories({
                             className={`mt-0.5 shrink-0 text-slate-500 transition ${open ? "rotate-90" : ""}`}
                           />
                           <div className="min-w-0">
-                            {mapping ? (
-                              <div className="flex flex-wrap items-center gap-2" onClick={(event) => event.stopPropagation()}>
-                                <input
-                                  autoFocus
-                                  value={draft}
-                                  onChange={(event) => setDraft(event.currentTarget.value)}
-                                  onKeyDown={(event) => {
-                                    if (event.key === "Enter") void save(repository.namespaces);
-                                    if (event.key === "Escape") { setEditing(null); setDraft(""); }
-                                  }}
-                                  placeholder="owner/projeto"
-                                  aria-label="Repositório do grupo"
-                                  className="w-52 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 outline-none focus:border-emerald-400/60"
-                                />
-                                <button
-                                  type="button"
-                                  disabled={saving}
-                                  onClick={() => void save(repository.namespaces)}
-                                  className="rounded-md bg-emerald-400 px-2 py-1 text-[11px] font-semibold text-slate-950 disabled:opacity-60"
+                            <div className="flex items-center gap-2">
+                              {repository.siteUrl ? (
+                                <a
+                                  href={repository.siteUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  onClick={stop}
+                                  title={`Abrir ${repository.siteUrl}`}
+                                  className="truncate font-medium text-sky-200 underline-offset-2 hover:underline"
                                 >
-                                  {saving ? "Salvando..." : "Salvar"}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => { setEditing(null); setDraft(""); }}
-                                  className="rounded-md border border-slate-700 px-2 py-1 text-[11px] text-slate-300"
+                                  {repository.label}
+                                </a>
+                              ) : (
+                                <span className="truncate font-medium text-slate-200">{repository.label}</span>
+                              )}
+                              {repository.repositoryUrl ? (
+                                <a
+                                  href={repository.repositoryUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  onClick={stop}
+                                  title={`Abrir ${repository.repository ?? "repositório"}`}
+                                  aria-label={`Abrir repositório ${repository.repository ?? ""}`}
+                                  className="shrink-0 text-slate-500 transition hover:text-slate-200"
                                 >
-                                  Cancelar
-                                </button>
-                              </div>
-                            ) : (
-                              <>
-                                <p className="truncate font-medium text-slate-200">
-                                  {repository.repository ?? repository.namespaces.join(", ")}
-                                </p>
-                                <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500">
-                                  <span className="truncate">
-                                    {repository.repository
-                                      ? `namespace ${repository.namespaces.join(", ")}`
-                                      : "repositório não identificado"}
-                                    {repository.podsWithoutMetrics > 0
-                                      ? ` · ${repository.podsWithoutMetrics} pod(s) sem métricas`
-                                      : ""}
-                                  </span>
-                                  {!repository.repository ? (
-                                    <button
-                                      type="button"
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        setEditing(repository.key);
-                                        setDraft("");
-                                        setError("");
-                                      }}
-                                      className="inline-flex items-center gap-1 rounded border border-slate-700 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800"
-                                    >
-                                      <Pencil size={10} /> definir
-                                    </button>
-                                  ) : null}
-                                </p>
-                              </>
-                            )}
+                                  <Link2 size={12} />
+                                </a>
+                              ) : null}
+                            </div>
+                            <p className="mt-0.5 truncate text-[10px] text-slate-500">
+                              {repository.repository ?? "repositório não identificado"}
+                              {repository.repository ? ` · ${repository.namespaces.join(", ")}` : ""}
+                              {repository.podsWithoutMetrics > 0
+                                ? ` · ${repository.podsWithoutMetrics} pod(s) sem métricas`
+                                : ""}
+                            </p>
                           </div>
                         </div>
                       </td>
@@ -585,29 +516,6 @@ function Repositories({
                     {open ? (
                       <tr>
                         <td colSpan={6} className="bg-slate-950/40 px-5 py-4">
-                          {!repository.repository ? (
-                            <div className="mb-3 flex flex-wrap items-center gap-2 text-[11px] text-slate-400" onClick={(event) => event.stopPropagation()}>
-                              <span>Sem repositório conhecido para este grupo.</span>
-                              <button
-                                type="button"
-                                onClick={() => { setEditing(repository.key); setDraft(""); setError(""); }}
-                                className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
-                              >
-                                <Pencil size={11} /> Definir repositório
-                              </button>
-                            </div>
-                          ) : (
-                            <div className="mb-3 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
-                              <span>{repository.repository}</span>
-                              <button
-                                type="button"
-                                onClick={() => { setEditing(repository.key); setDraft(repository.repository ?? ""); setError(""); }}
-                                className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
-                              >
-                                <Pencil size={11} /> Alterar
-                              </button>
-                            </div>
-                          )}
                           <table className="w-full border-collapse text-left text-[11px]">
                             <thead>
                               <tr className="text-[10px] uppercase tracking-[0.12em] text-slate-600">
@@ -641,7 +549,8 @@ function Repositories({
                           </table>
                           <p className="mt-3 text-[10px] leading-relaxed text-slate-600">
                             Percentuais em relação ao total de todos os repositórios. Disco é o uso real dos volumes
-                            persistentes (local-path); rede é o acumulado desde o início de cada pod.
+                            persistentes (local-path); rede é o acumulado desde o início de cada pod. O repositório e as
+                            URLs vêm das anotações do deploy (kube-node-manager.io/repository e /urls).
                           </p>
                         </td>
                       </tr>

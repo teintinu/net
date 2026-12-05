@@ -10,6 +10,8 @@ export interface ProjectInput {
   description: string;
   /** Repositório Git de onde o app lê o projeto e o manifesto de deploy. */
   repoUrl: string;
+  /** URLs públicas do serviço, separadas por ";" no cadastro; a primeira é a principal. */
+  urls: string[];
   /** Branch que publica: o merge nela dispara o deploy. */
   branch: string;
   /** Caminho do YAML aplicado no cluster, relativo à raiz do repositório. */
@@ -48,6 +50,7 @@ export const initialProjects: ReadonlyArray<
     kind: "identity",
     description: "Keycloak para autenticação compartilhada entre os projetos.",
     repoUrl: "",
+    urls: [],
     branch: defaultBranch,
     manifestPath: "",
     authMode: "required",
@@ -62,6 +65,7 @@ export const initialProjects: ReadonlyArray<
     kind: "cluster-manager",
     description: "Gerenciador Kubernetes e DNS autoritativo com login obrigatório e controle administrativo.",
     repoUrl: "",
+    urls: [],
     branch: defaultBranch,
     manifestPath: "",
     authMode: "required",
@@ -100,6 +104,36 @@ export class ProjectInputError extends Error {
     this.name = "ProjectInputError";
     this.field = field;
   }
+}
+
+const urlHostPattern =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))+$/;
+
+/**
+ * Normaliza as URLs públicas do serviço. Aceita `host`, `https://host` ou
+ * `https://host/caminho`; a primeira da lista é a URL principal exibida na
+ * página de infraestrutura. Sem lista, usa o próprio hostname do projeto.
+ */
+export function normalizePublicUrls(values: readonly string[], hostname: string): string[] {
+  const urls: string[] = [];
+  for (const raw of values) {
+    const text = (raw ?? "").trim();
+    if (!text) continue;
+    const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`;
+    let parsed: URL;
+    try {
+      parsed = new URL(withScheme);
+    } catch {
+      throw new ProjectInputError("urls", `URL inválida: ${text}. Use https://host ou host.`);
+    }
+    if (parsed.protocol !== "https:" || !urlHostPattern.test(parsed.hostname)) {
+      throw new ProjectInputError("urls", `URL inválida: ${text}. Use https://host ou host.`);
+    }
+    const normalized = `${parsed.protocol}//${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname}`.replace(/\/+$/, "");
+    if (!urls.includes(normalized)) urls.push(normalized);
+    if (urls.length > 8) throw new ProjectInputError("urls", "Informe no máximo 8 URLs.");
+  }
+  return urls;
 }
 
 function requireText(value: string | undefined, field: string, message: string): string {
@@ -153,6 +187,8 @@ export function validateProjectInput(input: ProjectInput): ProjectInput {
     );
   }
 
+  const urls = normalizePublicUrls(input.urls ?? [], hostname);
+
   const branch = requireText(input.branch ?? "", "branch", "Informe a branch de publicação.");
   if (!branchPattern.test(branch) || branch.startsWith("refs/")) {
     throw new ProjectInputError("branch", "Branch inválida: use apenas letras, números, ponto, hífen, _ e barra.");
@@ -196,6 +232,7 @@ export function validateProjectInput(input: ProjectInput): ProjectInput {
     name,
     description,
     repoUrl,
+    urls,
     branch,
     manifestPath,
     authMode: input.authMode,

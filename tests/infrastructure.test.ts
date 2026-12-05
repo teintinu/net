@@ -83,6 +83,9 @@ PODSTATS_BEGIN
 PODNET|net|manager-1|1024|2048
 PODDISK|net|manager-data|104857600
 PODSTATS_END
+ANNOT_BEGIN
+ANNOT|net|manager-1|https://github.com/teintinu/knm|https://net.teintinu.com;https://www.net.teintinu.com
+ANNOT_END
 METRICS_DONE`;
 
 describe("infrastructure node metrics", () => {
@@ -149,6 +152,8 @@ describe("infrastructure cluster metrics", () => {
       name: "manager-1",
       networkRxBytes: 1024,
       networkTxBytes: 2048,
+      repositoryUrl: "https://github.com/teintinu/knm",
+      siteUrls: ["https://net.teintinu.com", "https://www.net.teintinu.com"],
       node: "vps1",
       phase: "Running",
       restarts: 0,
@@ -160,6 +165,7 @@ describe("infrastructure cluster metrics", () => {
       memoryLimitMiB: 256,
     });
     expect(cluster.ingresses).toEqual([{ namespace: "net", hosts: ["net.teintinu.com"] }]);
+    expect(cluster.pods[0]?.siteUrls[0]).toBe("https://net.teintinu.com");
     expect(cluster.pods[1]).toMatchObject({
       name: "crashed",
       restarts: 7,
@@ -269,6 +275,8 @@ describe("infrastructure analysis", () => {
       image: "",
       networkRxBytes: null,
       networkTxBytes: null,
+      repositoryUrl: null,
+      siteUrls: [],
       restarts: 0,
       cpuMillis: 120,
       memoryMiB: 300,
@@ -448,6 +456,8 @@ describe("consumo por repositório", () => {
     restarts: 0,
     networkRxBytes: null as number | null,
     networkTxBytes: null as number | null,
+    repositoryUrl: null as string | null,
+    siteUrls: [] as string[],
     cpuMillis: null as number | null,
     memoryMiB: null as number | null,
     cpuRequestMillis: null as number | null,
@@ -492,22 +502,38 @@ describe("consumo por repositório", () => {
   test("junta namespaces do mesmo repositório e divide os percentuais pelo total", () => {
     const { repositories } = buildRepositories(
       [
-        pod({ namespace: "pekwaab-alpha", name: "a", cpuMillis: 100, memoryMiB: 100 }),
-        pod({ namespace: "pekwaab-beta", name: "b", cpuMillis: 300, memoryMiB: 100 }),
-        pod({ namespace: "ecovila", name: "c", cpuMillis: 400 }),
+        pod({
+          namespace: "pekwaab-alpha",
+          name: "a",
+          cpuMillis: 100,
+          memoryMiB: 100,
+          repositoryUrl: "https://github.com/teintinu/pekwaab",
+          siteUrls: ["https://pekwaab.com"],
+        }),
+        pod({
+          namespace: "pekwaab-beta",
+          name: "b",
+          cpuMillis: 300,
+          memoryMiB: 100,
+          repositoryUrl: "https://github.com/teintinu/pekwaab",
+          siteUrls: ["https://beta.pekwaab.com"],
+        }),
+        pod({
+          namespace: "ecovila",
+          name: "c",
+          cpuMillis: 400,
+          repositoryUrl: "https://github.com/teintinu/ecovila",
+          siteUrls: ["https://ecovila.teintinu.com"],
+        }),
       ],
       [],
-      {
-        repositories: {
-          "pekwaab-alpha": "teintinu/pekwaab",
-          "pekwaab-beta": "teintinu/pekwaab",
-          ecovila: "teintinu/ecovila",
-        },
-      },
     );
 
     const pekwaab = repositories.find((entry) => entry.repository === "teintinu/pekwaab")!;
     expect(pekwaab.namespaces).toEqual(["pekwaab-alpha", "pekwaab-beta"]);
+    expect(pekwaab.label).toBe("pekwaab.com");
+    expect(pekwaab.siteUrl).toBe("https://pekwaab.com");
+    expect(pekwaab.repositoryUrl).toBe("https://github.com/teintinu/pekwaab");
     expect(pekwaab.totals.cpuMillis).toBe(400);
     expect(pekwaab.shares.cpu).toBe(50);
     expect(pekwaab.shares.memory).toBe(100);
@@ -521,7 +547,7 @@ describe("consumo por repositório", () => {
         pod({ namespace: "auth", name: "keycloak-1", image: "quay.io/keycloak/keycloak:26.0.7", cpuMillis: 5 }),
       ],
       [],
-      { repositories: { portal: "teintinu/cvv-mgp" } },
+      { hostRepositories: { "portal-cvv.teintinu.com": "teintinu/cvv-mgp" } },
     );
 
     expect(repositories.find((entry) => entry.namespaces.includes("gps"))?.repository).toBe("teintinu/hazardd");
@@ -531,14 +557,27 @@ describe("consumo por repositório", () => {
   test("soma o uso real dos PVCs por namespace e a rede por repositório", () => {
     const { repositories, totals } = buildRepositories(
       [
-        pod({ namespace: "net", name: "manager", networkRxBytes: 1000, networkTxBytes: 500 }),
-        pod({ namespace: "auth", name: "keycloak", networkRxBytes: 3000, networkTxBytes: 1500 }),
+        pod({
+          namespace: "net",
+          name: "manager",
+          networkRxBytes: 1000,
+          networkTxBytes: 500,
+          repositoryUrl: "https://github.com/teintinu/knm",
+          siteUrls: ["https://net.teintinu.com"],
+        }),
+        pod({
+          namespace: "auth",
+          name: "keycloak",
+          networkRxBytes: 3000,
+          networkTxBytes: 1500,
+          repositoryUrl: "https://github.com/teintinu/auth",
+          siteUrls: ["https://auth.hoda5.com"],
+        }),
       ],
       [
         { namespace: "net", pvc: "manager-data", usedMiB: 200 },
         { namespace: "auth", pvc: "keycloak-db", usedMiB: 600 },
       ],
-      { repositories: { net: "teintinu/knm", auth: "teintinu/auth" } },
     );
 
     expect(repositories.find((entry) => entry.repository === "teintinu/knm")).toMatchObject({

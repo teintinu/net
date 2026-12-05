@@ -137,6 +137,11 @@ variáveis em inglês.
   no `.env` libera o grupo do socket (`group_add` no compose);
   o nome canônico aparece como `docker.io/library/<tag>` — compare por substring.
 - O gerenciador publicado precisa de `KUBE_NODE_MANAGER_ALLOWED_HOSTS` com o hostname público.
+- **Contrato de deploy**: todo deploy exige repositório GitHub e pelo menos uma URL pública; os
+  valores viram as anotações `kube-node-manager.io/repository` e `kube-node-manager.io/urls`
+  (a primeira URL é a principal, extras separadas por `;`) no pod template. Sem isso o deploy é
+  recusado (`DEPLOY_METADATA_MISSING`) antes de tocar no cluster. A página de infraestrutura agrupa
+  o consumo pelo repositório e exibe a URL principal com link para o site e para o repositório.
 - Certificado usa HTTP-01 pelo Traefik; depende de o hostname já resolver para o cluster.
 - Projeto novo com delegação nossa: **o Ingress é criado primeiro e o registro A nasce do Ingress**
   (`reconcileProjectDns` com o target `net`/`auth`). Exigir que o hostname já resolva antes de criar o
